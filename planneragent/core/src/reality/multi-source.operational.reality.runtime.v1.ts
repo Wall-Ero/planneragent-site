@@ -1,3 +1,4 @@
+import { readAdmittedPersistentStateScopeV2 } from "./persistent.source.observation.bridge.v1";
 import type { OperationalSignalScopeBindingV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 import type { GovernedSourceEventCoverageCapabilityV1 } from "../cognition/governed.source.event.coverage.capability.v1";
 import { composeCanonicalOperationalRealityV1 } from "./canonical.operational.reality.composition.v1";
@@ -8,7 +9,8 @@ import {
 } from "./governed.multi-source.reality.alignment.v1";
 import {
   createObservationBreadthV1,
-  type GovernedOperationalRepresentationV1,
+  type GovernedOperationalRepresentation,
+  type PersistentRepresentationScopeV2,
   type OperationalRepresentationRelationshipV1,
 } from "./governed.operational.representation.v1";
 
@@ -21,16 +23,23 @@ export async function composeExistingObservedOperationalRealityV1(input: Readonl
   representation_relationships: readonly OperationalRepresentationRelationshipV1[];
   coverage: readonly GovernedSourceEventCoverageCapabilityV1[];
 }>) {
-  const representations = new Map<string, GovernedOperationalRepresentationV1>();
+  const representations = new Map<string, GovernedOperationalRepresentation>();
+  const persistentScopes = new Map<GovernedOperationalRepresentation, PersistentRepresentationScopeV2>();
   for (const observation of input.observations) {
     if (observation.source.kind === "PERSISTENT_REPRESENTATION") {
-      representations.set(observation.source.representation.representation_id, observation.source.representation);
+      const { representation } = observation.source;
+      if (representation.version === 2) {
+        persistentScopes.set(representation, readAdmittedPersistentStateScopeV2(observation, input.tenant_id, input.evaluation_scope));
+      }
+      representations.set(representation.representation_id, representation);
     }
   }
   const observation_breadth = await createObservationBreadthV1({
     version: 1,
     evaluation_scope: input.evaluation_scope,
     representations: [...representations.values()],
+    tenant_id: input.tenant_id,
+    persistent_scopes: [...persistentScopes.values()],
   });
   const alignment = await alignGovernedMultiSourceOperationalRealityV1({
     version: input.version,

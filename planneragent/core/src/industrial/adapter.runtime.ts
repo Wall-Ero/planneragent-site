@@ -4,7 +4,7 @@ import {
   type ConnectorHealth,
   type ConnectorInvocationSnapshot,
 } from "./system.registry";
-import { getCapabilityById } from "./capabilities";
+import { getCapabilityById, READ_EDGE_OBSERVATIONS } from "./capabilities";
 import type {
   AuthenticatedWorkloadIdentity,
   ConnectorAccessDenial,
@@ -77,7 +77,15 @@ export type AdapterRuntimeOptions = Readonly<{
   now?: () => number;
   recordDiagnostic?: (diagnostic: ConnectorRuntimeDiagnostic) => void;
   policyEvaluators?: DataPolicyEvaluators;
+  observationBinding?: object;
 }>;
+
+// Only a successful execution of the registered read-only edge adapter creates this receipt.
+const edgeAcquisitions = new WeakMap<AdapterExecutionResult, Readonly<{ workloadId: string; binding: object; output: unknown }>>();
+export function readExecutedEdgeAcquisitionV1(result: AdapterExecutionResult, workloadId: string, binding: object): unknown {
+  const acquisition = edgeAcquisitions.get(result);
+  return acquisition?.workloadId === workloadId && acquisition.binding === binding ? structuredClone(acquisition.output) : undefined;
+}
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5_000;
 const DEFAULT_HEALTH_MAX_AGE_MS = 30_000;
@@ -435,8 +443,8 @@ export async function executeAdapter(
     );
   }
 
-  return Object.freeze({
-    ok: true,
+  const result = Object.freeze({
+    ok: true as const,
     capability_id: input.capability_id,
     connector_id: connector.connectorId,
     connector_identity_id: connector.identity.identityId,
@@ -448,4 +456,12 @@ export async function executeAdapter(
     output: execution.output,
     executed_at: new Date(now).toISOString(),
   });
+  if (input.capability_id === READ_EDGE_OBSERVATIONS.id && options.observationBinding) {
+    try {
+      edgeAcquisitions.set(result, { workloadId: workload.workloadId, binding: options.observationBinding, output: structuredClone(result.output) });
+    } catch {
+      // An uncopyable envelope is ineligible for canonical edge observation.
+    }
+  }
+  return result;
 }

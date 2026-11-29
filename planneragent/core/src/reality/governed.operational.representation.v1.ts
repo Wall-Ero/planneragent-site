@@ -1,4 +1,4 @@
-import type { OperationalSubjectRefV1 } from "../cognition/canonical.operational.roles.v1";
+import { createOperationalDomainEvidenceProfileV1, resolveOperationalEvidenceRoleV1, type OperationalDomainEvidenceProfileV1, type OperationalSubjectRefV1 } from "../cognition/canonical.operational.roles.v1";
 import type { OperationalSignalScopeBindingV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 import { verifyOperationalSignalEvaluationScopeV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 
@@ -24,13 +24,177 @@ export async function createGovernedOperationalRepresentationV1(input:Readonly<{
  const identity={version:1 as const,representation_ref:required(input.representation_ref,"IORS_REPRESENTATION_REF_REQUIRED"),company_id,domain_ref,governed_scope_refs:refs(input.governed_scope_refs,"IORS_SCOPE_REQUIRED"),subject_refs:refs(input.subjects.map(x=>x.subject_id),"IORS_SUBJECT_REQUIRED",true),observability:input.observability,refreshability:input.refreshability,refresh_policy_ref:required(input.refresh_policy_ref,"IORS_REFRESH_POLICY_REQUIRED")};const representation_digest=await sha(identity),representation_id=`governed-operational-representation:sha256:${representation_digest}`;
  const semantic={...identity,representation_id,representation_digest,source_binding_refs:refs(input.source_binding_refs,"IORS_SOURCE_BINDING_REQUIRED"),provenance_refs:refs(input.provenance_refs,"IORS_PROVENANCE_REQUIRED"),causal_lineage_refs:refs(input.causal_lineage_refs,"IORS_LINEAGE_REQUIRED")};const artifact_digest=await sha(semantic);return freeze({...semantic,artifact_digest,digest_algorithm:"SHA-256"as const,observational_only:true as const,grants_authority:false as const,grants_execution:false as const});
 }
-export async function createOperationalRepresentationRelationshipV1(input:Readonly<{version:1;relationship_kind:OperationalRepresentationRelationshipKindV1;source:GovernedOperationalRepresentationV1;target:GovernedOperationalRepresentationV1;independence_evidence_refs?:readonly string[];provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>):Promise<OperationalRepresentationRelationshipV1>{
+export async function createOperationalRepresentationRelationshipV1(input:Readonly<{version:1;relationship_kind:OperationalRepresentationRelationshipKindV1;source:GovernedOperationalRepresentation;target:GovernedOperationalRepresentation;independence_evidence_refs?:readonly string[];provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>):Promise<OperationalRepresentationRelationshipV1>{
  safe(input as object);if(input.version!==1||!relationshipKinds.has(input.relationship_kind)||input.source.company_id!==input.target.company_id||input.source.representation_id===input.target.representation_id)throw new Error("IORS_RELATIONSHIP_INVALID");const independence=input.relationship_kind==="INDEPENDENT"?"ESTABLISHED"as const:"NOT_ESTABLISHED"as const,evidence=refs(input.independence_evidence_refs??[],"IORS_INDEPENDENCE_EVIDENCE_REQUIRED",input.relationship_kind!=="INDEPENDENT");if(input.relationship_kind==="INDEPENDENT"&&!evidence.length)throw new Error("IORS_INDEPENDENCE_EVIDENCE_REQUIRED");
  const semantic={version:1 as const,relationship_kind:input.relationship_kind,source_representation_id:input.source.representation_id,target_representation_id:input.target.representation_id,independence,independence_evidence_refs:evidence,provenance_refs:refs(input.provenance_refs,"IORS_RELATIONSHIP_PROVENANCE_REQUIRED"),causal_lineage_refs:refs([...input.causal_lineage_refs,input.source.representation_id,input.target.representation_id],"IORS_RELATIONSHIP_LINEAGE_REQUIRED")};const relationship_digest=await sha(semantic);return freeze({...semantic,relationship_id:`operational-representation-relationship:sha256:${relationship_digest}`,relationship_digest,digest_algorithm:"SHA-256"as const,observational_only:true as const,grants_authority:false as const,grants_execution:false as const});
 }
-export function classifyGovernedOperationalEvidenceV1(input:Readonly<{version:1;evidence_ref:string;evidence_kind:AdHocOperationalEvidenceKindV1;provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>|Readonly<{version:1;evidence_ref:string;representation:GovernedOperationalRepresentationV1;provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>):GovernedOperationalEvidenceIntroductionV1{
+export function classifyGovernedOperationalEvidenceV1(input:Readonly<{version:1;evidence_ref:string;evidence_kind:AdHocOperationalEvidenceKindV1;provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>|Readonly<{version:1;evidence_ref:string;representation:GovernedOperationalRepresentation;provenance_refs:readonly string[];causal_lineage_refs:readonly string[]}>):GovernedOperationalEvidenceIntroductionV1{
  if(input.version!==1)throw new Error("IORS_EVIDENCE_VERSION_UNSUPPORTED");if("evidence_kind"in input&&!evidenceKinds.has(input.evidence_kind))throw new Error("IORS_EVIDENCE_KIND_UNSUPPORTED");const base={version:1 as const,evidence_ref:required(input.evidence_ref,"IORS_EVIDENCE_REF_REQUIRED"),provenance_refs:refs(input.provenance_refs,"IORS_EVIDENCE_PROVENANCE_REQUIRED"),causal_lineage_refs:refs(input.causal_lineage_refs,"IORS_EVIDENCE_LINEAGE_REQUIRED"),creates_operational_representation:false as const};return freeze("representation"in input?{...base,introduction_mode:"PERSISTENT_REPRESENTATION_OBSERVATION"as const,representation_id:input.representation.representation_id}:{...base,introduction_mode:"REQUEST_BOUND_AD_HOC"as const,evidence_kind:input.evidence_kind});
 }
-export async function createObservationBreadthV1(input:Readonly<{version:1;evaluation_scope:OperationalSignalScopeBindingV1;representations:readonly GovernedOperationalRepresentationV1[]}>):Promise<ObservationBreadthV1>{
- safe(input as object);if(input.version!==1)throw new Error("OBSERVATION_BREADTH_VERSION_UNSUPPORTED");const scope=input.evaluation_scope.scope;await verifyOperationalSignalEvaluationScopeV1(scope,scope);const eligible=input.representations.filter(x=>x.company_id===scope.company_id&&x.governed_scope_refs.includes(scope.scope_id));if(eligible.length!==input.representations.length)throw new Error("OBSERVATION_BREADTH_SCOPE_MISMATCH");const representations=refs(eligible.map(x=>x.representation_id),"OBSERVATION_BREADTH_REPRESENTATION_INVALID",true),semantic={version:1 as const,breadth_kind:"DISTINCT_GOVERNED_OPERATIONAL_REPRESENTATIONS"as const,company_id:scope.company_id,scope_id:scope.scope_id,scope_digest:scope.scope_digest,evidence_as_of:input.evaluation_scope.evidence_as_of,evaluated_at:input.evaluation_scope.evaluated_at,representations,count:representations.length};const breadth_digest=await sha(semantic);return freeze({...semantic,breadth_id:`observation-breadth:sha256:${breadth_digest}`,breadth_digest,digest_algorithm:"SHA-256"as const,observational_only:true as const,tier_independent:true as const,confidence_independent:true as const,grants_authority:false as const,grants_execution:false as const});
+export async function createObservationBreadthV1(input:Readonly<{version:1;evaluation_scope:OperationalSignalScopeBindingV1;representations:readonly GovernedOperationalRepresentation[];tenant_id?:string;persistent_scopes?:readonly PersistentRepresentationScopeV2[]}>):Promise<ObservationBreadthV1>{
+ safe(input as object);if(input.version!==1)throw new Error("OBSERVATION_BREADTH_VERSION_UNSUPPORTED");const scope=input.evaluation_scope.scope;await verifyOperationalSignalEvaluationScopeV1(scope,scope);const eligible=input.representations.filter(x=>{
+  if(x.version===1&&!isPersistentRepresentationIdV2(x.representation_id))return x.company_id===scope.company_id&&x.governed_scope_refs.includes(scope.scope_id);
+  if(x.version!==2)throw new Error("IORS_PERSISTENT_SCOPE_REQUIRED");
+  assertPersistentRepresentationScopeV2(x,input.tenant_id,input.evaluation_scope,input.persistent_scopes?.find(binding=>binding.representation===x));
+  return true;
+ });if(eligible.length!==input.representations.length)throw new Error("OBSERVATION_BREADTH_SCOPE_MISMATCH");const representations=refs(eligible.map(x=>x.representation_id),"OBSERVATION_BREADTH_REPRESENTATION_INVALID",true),semantic={version:1 as const,breadth_kind:"DISTINCT_GOVERNED_OPERATIONAL_REPRESENTATIONS"as const,company_id:scope.company_id,scope_id:scope.scope_id,scope_digest:scope.scope_digest,evidence_as_of:input.evaluation_scope.evidence_as_of,evaluated_at:input.evaluation_scope.evaluated_at,representations,count:representations.length};const breadth_digest=await sha(semantic);return freeze({...semantic,breadth_id:`observation-breadth:sha256:${breadth_digest}`,breadth_digest,digest_algorithm:"SHA-256"as const,observational_only:true as const,tier_independent:true as const,confidence_independent:true as const,grants_authority:false as const,grants_execution:false as const});
+}
+
+const persistentIdentityPrefix = "governed-operational-representation:v2:sha256:";
+export const isPersistentRepresentationIdV2 = (id: string) => id.startsWith(persistentIdentityPrefix);
+
+type PersistentIdentityV2 = Readonly<{
+  version: 2;
+  representation_ref: string;
+  tenant_id: string;
+  company_id: string;
+  domain_ref: string;
+  governed_scope_ref: string;
+  source_binding_ref: string;
+  source_identity_ref: string;
+  profile_digest: string;
+  refresh_policy_ref: string;
+}>;
+
+export type GovernedOperationalRepresentationV2 = PersistentIdentityV2 &
+  Omit<GovernedOperationalRepresentationV1, "version" | "governed_scope_refs" | "subject_refs" | "source_binding_refs">;
+export type GovernedOperationalRepresentation = GovernedOperationalRepresentationV1 | GovernedOperationalRepresentationV2;
+
+export async function createGovernedOperationalRepresentationV2(input: PersistentIdentityV2 &
+  Pick<GovernedOperationalRepresentationV1, "provenance_refs" | "causal_lineage_refs">): Promise<GovernedOperationalRepresentationV2> {
+  safe(input);
+  if (input.version !== 2 || !/^[a-f0-9]{64}$/u.test(input.profile_digest)) throw new Error("IORS_PERSISTENT_IDENTITY_INVALID");
+  const identity = {
+    version: 2 as const,
+    representation_ref: required(input.representation_ref, "IORS_REPRESENTATION_REF_REQUIRED"),
+    tenant_id: required(input.tenant_id, "IORS_TENANT_REQUIRED"),
+    company_id: required(input.company_id, "IORS_COMPANY_REQUIRED"),
+    domain_ref: required(input.domain_ref, "IORS_DOMAIN_REQUIRED"),
+    governed_scope_ref: required(input.governed_scope_ref, "IORS_SCOPE_REQUIRED"),
+    source_binding_ref: required(input.source_binding_ref, "IORS_SOURCE_BINDING_REQUIRED"),
+    source_identity_ref: required(input.source_identity_ref, "IORS_SOURCE_IDENTITY_REQUIRED"),
+    profile_digest: input.profile_digest,
+    refresh_policy_ref: required(input.refresh_policy_ref, "IORS_REFRESH_POLICY_REQUIRED"),
+    observability: "PERSISTENT" as const,
+    refreshability: "INDEPENDENTLY_REFRESHABLE" as const,
+  };
+  const representation_digest = await sha(identity);
+  const semantic = {
+    ...identity, representation_digest, representation_id: persistentIdentityPrefix + representation_digest,
+    provenance_refs: refs(input.provenance_refs, "IORS_PROVENANCE_REQUIRED"),
+    causal_lineage_refs: refs(input.causal_lineage_refs, "IORS_LINEAGE_REQUIRED"),
+  };
+  return freeze({
+    ...semantic, artifact_digest: await sha(semantic), digest_algorithm: "SHA-256" as const,
+    observational_only: true as const, grants_authority: false as const, grants_execution: false as const,
+  });
+}
+
+type PersistentScopeLookupV2 = Readonly<{
+  representation_id: string;
+  tenant_id: string;
+  company_id: string;
+  domain_ref: string;
+  request_id: string;
+  scope_id: string;
+  scope_digest: string;
+  source_snapshot_ref: string;
+  evidence_as_of: string;
+  evaluated_at: string;
+  acquisition_context_ref: string;
+  workload_id: string;
+}>;
+
+export type PersistentRepresentationGrantV2 = Readonly<{
+  representation: GovernedOperationalRepresentationV2;
+  profile: OperationalDomainEvidenceProfileV1;
+  request_id: string;
+  scope_id: string;
+  scope_digest: string;
+  source_snapshot_ref: string;
+  evidence_as_of: string;
+  evaluated_at: string;
+  acquisition_context_ref: string;
+  workload_id: string;
+  subject_kind: string;
+  evidence_kind: string;
+  dimension_ref: string;
+  operational_state_ref: string;
+  allowed_state_refs: readonly string[];
+  admission_ref: string;
+  capability_id: "read_edge_observations";
+}>;
+
+// Configured server-side alongside connector access; caller request data supplies no grant.
+export type PersistentScopeResolverV2 = (query: PersistentScopeLookupV2) => Promise<PersistentRepresentationGrantV2 | null>;
+export type PersistentRepresentationScopeV2 = PersistentRepresentationGrantV2 & Readonly<{
+  version: 2;
+  binding_ref: string;
+}>;
+const issuedPersistentScopes = new WeakSet<PersistentRepresentationScopeV2>();
+
+export async function resolvePersistentRepresentationScopeV2(
+  representation: GovernedOperationalRepresentationV2,
+  tenant_id: string,
+  evaluation: OperationalSignalScopeBindingV1,
+  execution: Readonly<{ acquisition_context_ref: string; workload_id: string }>,
+  resolve?: PersistentScopeResolverV2,
+): Promise<PersistentRepresentationScopeV2> {
+  const { scope, evidence_as_of, evaluated_at } = evaluation;
+  if (scope.scope_type !== "REQUEST_DATASET") throw new Error("IORS_PERSISTENT_SCOPE_TYPE_UNSUPPORTED");
+  const cutoff = Date.parse(evidence_as_of), evaluated = Date.parse(evaluated_at);
+  if (!Number.isFinite(cutoff) || !Number.isFinite(evaluated) || cutoff > evaluated ||
+      new Date(cutoff).toISOString() !== evidence_as_of || new Date(evaluated).toISOString() !== evaluated_at) {
+    throw new Error("IORS_PERSISTENT_SCOPE_TIME_INVALID");
+  }
+  await verifyOperationalSignalEvaluationScopeV1(scope, { request_id: scope.request_id, company_id: representation.company_id });
+  const query = freeze({
+    representation_id: representation.representation_id, tenant_id, company_id: scope.company_id,
+    domain_ref: `domain:${scope.domain}`, request_id: scope.request_id, scope_id: scope.scope_id,
+    scope_digest: scope.scope_digest, source_snapshot_ref: scope.source_snapshot_ref, evidence_as_of, evaluated_at,
+    ...execution,
+  });
+  const admission = await resolve?.(query);
+  if (!admission) throw new Error("IORS_PERSISTENT_SCOPE_REQUIRED");
+  const trusted = structuredClone(admission);
+  const canonicalRepresentation = await createGovernedOperationalRepresentationV2(trusted.representation);
+  const profile = await createOperationalDomainEvidenceProfileV1(trusted.profile);
+  const mapping = resolveOperationalEvidenceRoleV1(profile, trusted.evidence_kind);
+  if (canonical(representation) !== canonical(canonicalRepresentation) || canonical(trusted.representation) !== canonical(canonicalRepresentation) ||
+      canonicalRepresentation.tenant_id !== query.tenant_id || canonicalRepresentation.company_id !== query.company_id ||
+      canonicalRepresentation.domain_ref !== query.domain_ref || trusted.request_id !== query.request_id ||
+      trusted.scope_id !== query.scope_id || trusted.scope_digest !== query.scope_digest ||
+      trusted.source_snapshot_ref !== query.source_snapshot_ref || trusted.evidence_as_of !== evidence_as_of ||
+      trusted.evaluated_at !== evaluated_at || trusted.acquisition_context_ref !== execution.acquisition_context_ref ||
+      trusted.workload_id !== execution.workload_id || trusted.capability_id !== "read_edge_observations" ||
+      profile.domain_ref !== query.domain_ref || profile.profile_digest !== canonicalRepresentation.profile_digest ||
+      !profile.supported_subject_kinds.includes(trusted.subject_kind) || mapping.role !== "OBSERVATION" || mapping.modality !== "SNAPSHOT") {
+    throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
+  }
+  const binding = freeze({
+    ...trusted, representation: canonicalRepresentation, profile, version: 2 as const,
+    admission_ref: required(trusted.admission_ref, "IORS_PERSISTENT_SCOPE_ADMISSION_REQUIRED"),
+    dimension_ref: required(trusted.dimension_ref, "IORS_PERSISTENT_SCOPE_DIMENSION_REQUIRED"),
+    operational_state_ref: required(trusted.operational_state_ref, "IORS_PERSISTENT_SCOPE_STATE_REQUIRED"),
+    allowed_state_refs: refs(trusted.allowed_state_refs, "IORS_PERSISTENT_SCOPE_STATES_REQUIRED"),
+    binding_ref: `iors-evaluation-binding:v2:sha256:${await sha({ query, trusted })}`,
+  });
+  issuedPersistentScopes.add(binding);
+  return binding;
+}
+
+export function assertPersistentRepresentationScopeV2(
+  representation: GovernedOperationalRepresentationV2,
+  tenant_id: string | undefined,
+  evaluation: OperationalSignalScopeBindingV1,
+  binding?: PersistentRepresentationScopeV2,
+): asserts binding is PersistentRepresentationScopeV2 {
+  const scope = evaluation.scope;
+  if (scope.scope_type !== "REQUEST_DATASET") throw new Error("IORS_PERSISTENT_SCOPE_TYPE_UNSUPPORTED");
+  if (!binding || !issuedPersistentScopes.has(binding) || binding.representation !== representation ||
+      representation.tenant_id !== tenant_id || representation.company_id !== scope.company_id ||
+      representation.domain_ref !== `domain:${scope.domain}` || binding.request_id !== scope.request_id ||
+      binding.scope_id !== scope.scope_id || binding.scope_digest !== scope.scope_digest ||
+      binding.source_snapshot_ref !== scope.source_snapshot_ref || binding.evidence_as_of !== evaluation.evidence_as_of ||
+      binding.evaluated_at !== evaluation.evaluated_at) throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
 }

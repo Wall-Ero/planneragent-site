@@ -60,6 +60,10 @@ type Variant =
 
 function fixture(variant?: Variant) {
   const calls: string[] = [];
+  let sampledAt = asOf;
+  const now = vi.fn(() => asOf);
+  let sourceIdentity = "origin:fixture";
+  let evaluationTime = asOf;
   const actorRow = {
     binding_id: binding, actor_id: actor, principal_id: principal, membership_id: member,
     tenant_id: tenant, company_id: company, effective_from: issued, policy_id: v1,
@@ -88,7 +92,10 @@ function fixture(variant?: Variant) {
     invalidation_reasons: [], correlation_id: "proof:fixture",
     causal_references: [chain, graph.graph_version_id, responsibility, root].sort(),
   };
-  const proofId = `oag-authority-proof:sha256:${hash(semantic)}`;
+  const proofRecord = (record: typeof semantic) => {
+    const authority_proof_id = `oag-authority-proof:sha256:${hash(record)}`;
+    return { ...record, authority_proof_id, proof_digest: hash({ authority_proof_id, ...record }) };
+  };
   const inputs: { prefix: string; args: unknown[]; rows: object[] }[] = [
     { prefix: "SELECT * FROM oir_server_sessions", args: ["session:fixture"], rows: [{
       session_id: "session:fixture", principal_id: principal, external_authentication_identity_id: "identity:fixture",
@@ -129,7 +136,7 @@ function fixture(variant?: Variant) {
     }] },
     { prefix: "SELECT * FROM oag_can_authority_proofs", args: [actor, principal, tenant, company],
       rows: variant === "no-proof" ? [] : [{
-        ...semantic, ...actorRow, authority_proof_id: proofId, proof_digest: hash({ authority_proof_id: proofId, ...semantic }),
+        ...proofRecord(semantic), ...actorRow,
         responsibility_references_json: JSON.stringify([responsibility]), declaration_version_ids_json: JSON.stringify([declaration]),
         delegation_references_json: "[]", graph_version_id: graph.graph_version_id, policy_id: v2, policy_version: 2,
         effective_scope_json: JSON.stringify(scope), invalidation_reasons_json: "[]",
@@ -137,6 +144,17 @@ function fixture(variant?: Variant) {
         expires_at: variant === "expired-proof" ? asOf : expiry,
       }] },
   ];
+  function updateRow(prefix: string, fields: object) {
+    const row = inputs.find(input => input.prefix.startsWith(prefix))?.rows[0];
+    if (!row) throw new Error("Fixture row missing");
+    Object.assign(row, fields);
+  }
+  function replaceMembership() {
+    const membership_id = "membership:replacement";
+    updateRow("SELECT membership_id", { membership_id });
+    updateRow("SELECT selections.company_selection_id", { membership_id });
+    inputs.find(input => input.prefix.startsWith("SELECT membership_roles.platform_role_id"))!.args = [membership_id];
+  }
   const audit = vi.fn();
   const forbiddenWrite = vi.fn();
   const fixtureErrors: unknown[] = [];
@@ -147,7 +165,7 @@ function fixture(variant?: Variant) {
       function bind(...args: unknown[]) {
         function rows() {
           const entry = inputs.find(({ prefix }) => normalized.startsWith(prefix));
-          try { expect(entry).toBeDefined(); expect(args).toEqual(entry?.args); }
+          try { expect(entry).toBeDefined(); expect(args).toEqual(entry?.args.map(arg => arg === asOf ? sampledAt : arg)); }
           catch (error) { fixtureErrors.push(error); throw error; }
           return entry!.rows;
         }
@@ -173,7 +191,7 @@ function fixture(variant?: Variant) {
     expect(query).toMatchObject({ tenant_id: tenant, company_id: company, requested_scope: scope });
     if (variant === "no-admission") return [];
     const evaluation_scope = await bindOperationalSignalsToScopeV1({
-      request_id: query.correlation_id, company_id: company, evidence_as_of: issued, evaluated_at: asOf,
+      request_id: query.correlation_id, company_id: company, evidence_as_of: issued, evaluated_at: evaluationTime,
       scope: await createOperationalSignalEvaluationScopeV1({
         version: 1, scope_type: "REQUEST_DATASET", request_id: query.correlation_id, company_id: company,
         domain: scope.domain, evidence_selection_ref: admissionRef, source_snapshot_ref: "snapshot:fixture",
@@ -186,7 +204,7 @@ function fixture(variant?: Variant) {
     const retention = await createCanonicalDocumentaryEvidenceRetentionV1({
       tenant_id: tenant, evaluation_scope, composition: null, selected_entries: [{
         documentary_ref: documentRef, introduction, source_document_digest: documentDigest,
-        original_source_identity_ref: "origin:fixture", source_observation_time: { kind: "UNKNOWN" }, documentary_acquired_at: issued,
+        original_source_identity_ref: sourceIdentity, source_observation_time: { kind: "UNKNOWN" }, documentary_acquired_at: issued,
       }],
     });
     return [{
@@ -208,7 +226,7 @@ function fixture(variant?: Variant) {
     continuity_repository: new Proxy({} as NonNullable<Parameters<typeof anonymousVisionConversationRouteV1>[2]>["continuity_repository"] & object, { get: continuity }),
   }));
   const dependencies = {
-    db, now: () => asOf, tenant_id: tenant, company_id: company,
+    db, now: () => { sampledAt = now(); return sampledAt; }, tenant_id: tenant, company_id: company,
     requested_scope: variant === "scope" ? { ...scope, scopes: ["outside:scope"] } : scope,
     sources: { mode: "SYNTHETIC_OFFLINE_ONLY" as const, find }, readHistoricalBytes: read,
   };
@@ -217,7 +235,15 @@ function fixture(variant?: Variant) {
     expect(fixtureErrors).toEqual([]);
     for (const counter of [publicCalls, provider, shadow, continuity, forbiddenWrite]) expect(counter).not.toHaveBeenCalled();
   }
-  return { calls, dispatch, find, read, audit, expectIsolated, publicCalls, dependencies };
+  return {
+    calls, dispatch, find, read, audit, expectIsolated, publicCalls, dependencies, now, updateRow, replaceMembership,
+    replaceProof() {
+      updateRow("SELECT * FROM oag_can_authority_proofs",
+        proofRecord({ ...semantic, correlation_id: "proof:replacement" }));
+    },
+    changeSourceIdentity: () => { sourceIdentity = "origin:replacement"; },
+    changeEvaluationTime: () => { evaluationTime = "2026-11-29T09:10:00.000Z"; },
+  };
 }
 
 function request(message = HISTORICAL, session = cookie, data = {}, headers = {}) {
@@ -256,7 +282,7 @@ it("renders the authorized historical result through the existing client, Gatewa
   expect(requests[0]!.headers.get(HEADER)).toBe("1");
   expect(requests[0]!.headers.has(ID)).toBe(false);
   expect(requests[0]!.headers.has(CONTEXT)).toBe(false);
-  expect(f.calls).toEqual(["admission", "bytes"]);
+  expect(f.calls).toEqual(["admission", "admission", "bytes", "admission"]);
   expect(f.read).toHaveBeenCalledWith(expect.objectContaining({
     authority_proof_ref: expect.stringMatching(/^oag-authority-proof:sha256:/), documentary_ref: documentRef,
   }));
@@ -269,6 +295,98 @@ it("answers the mandate question with historical-only abstention before reading 
   await expectProtected(await f.dispatch(request(CURRENT, cookie, {}, { [ID]: crypto.randomUUID(), [CONTEXT]: "a".repeat(64) })), 200, {
     outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
   });
+  expect(f.calls).toEqual(["admission", "admission"]);
+  f.expectIsolated();
+});
+
+const beforeRead = "2026-11-29T09:16:00.000Z";
+const beforeRelease = "2026-11-29T09:17:00.000Z";
+
+it("lifecycle uses fresh time at both gates while keeping the original documentary reference", async () => {
+  const f = fixture();
+  f.now.mockReturnValueOnce(asOf).mockReturnValueOnce(beforeRead).mockReturnValueOnce(beforeRelease);
+  await expectProtected(await f.dispatch(request()), 200, {
+    outcome: "HISTORICAL_OBSERVATION", acquired_at: issued, provenance_refs: [provenance],
+    current_next_step_candidate_id: null,
+  });
+  expect(f.now).toHaveBeenCalledTimes(3);
+  expect(f.calls).toEqual(["admission", "admission", "bytes", "admission"]);
+  expect(f.read).toHaveBeenCalledOnce();
+  expect(f.read).toHaveBeenCalledWith(expect.objectContaining({ expected_sha256: documentDigest }));
+  f.expectIsolated();
+});
+
+type LifecycleFixture = ReturnType<typeof fixture>;
+const changesBeforeRead: [string, (f: LifecycleFixture) => void, number][] = [
+  ["session revocation", f => f.updateRow("SELECT * FROM oir_server_sessions", { lifecycle_state: "REVOKED" }), 1],
+  ["session expiry", f => { f.now.mockReturnValue(expiry); }, 1],
+  ["session rotation", f => f.updateRow("SELECT * FROM oir_server_sessions", { lifecycle_state: "ROTATED" }), 1],
+  ["session replacement", f => f.updateRow("SELECT * FROM oir_server_sessions", { session_id: "session:replacement" }), 1],
+  ["principal replacement", f => f.updateRow("SELECT * FROM oir_server_sessions", { principal_id: "principal:replacement" }), 1],
+  ["membership state version", f => f.updateRow("SELECT membership_id", { state_version: asOf }), 1],
+  ["membership replacement", f => f.replaceMembership(), 1],
+  ["tenant replacement", f => f.updateRow("SELECT ownership.company_id", { tenant_id: "tenant:replacement" }), 1],
+  ["company replacement", f => f.updateRow("SELECT selections.company_selection_id", { company_id: "company:replacement" }), 1],
+  ["ownership replacement", f => f.updateRow("SELECT ownership.company_id", { ownership_reference: "ownership:replacement" }), 1],
+  ["selection replacement", f => f.updateRow("SELECT selections.company_selection_id", {
+    company_selection_id: "selection:replacement", selection_reference: "selection:replacement",
+  }), 1],
+  ["actor loss", f => f.updateRow("SELECT b.binding_id", { actor_id: "actor:replacement" }), 1],
+  ["proof replacement", f => f.replaceProof(), 1],
+  ["invalid clock", f => { f.now.mockReturnValue("invalid"); }, 1],
+  ["regressive clock", f => { f.now.mockReturnValue(issued); }, 1],
+  ["source identity and retention replacement", f => f.changeSourceIdentity(), 2],
+  ["documentary evaluation context replacement", f => f.changeEvaluationTime(), 2],
+];
+
+it.each(changesBeforeRead)("lifecycle denies %s before the byte read", async (_name, change, lookups) => {
+  const f = fixture();
+  f.now.mockReturnValue(beforeRead).mockReturnValueOnce(asOf);
+  const find = f.find.getMockImplementation()!;
+  f.find.mockImplementationOnce(async query => {
+    const admitted = await find(query);
+    change(f);
+    return admitted;
+  });
+  await expectProtected(await f.dispatch(request()), 403, { error: "DENIED" });
+  expect(f.find).toHaveBeenCalledTimes(lookups);
+  expect(f.read).not.toHaveBeenCalled();
+  f.expectIsolated();
+});
+
+it("lifecycle denies release when the proof is revoked during the byte read", async () => {
+  const f = fixture();
+  f.now.mockReturnValueOnce(asOf).mockReturnValueOnce(beforeRead).mockReturnValueOnce(beforeRelease);
+  const read = f.read.getMockImplementation()!;
+  f.read.mockImplementationOnce(async () => {
+    const result = await read();
+    f.updateRow("SELECT r.*,c.chain_id", { root_until: beforeRelease });
+    return result;
+  });
+  const result = await f.dispatch(request());
+  const safe = result.clone();
+  await expectProtected(result, 403, { error: "DENIED" });
+  expect(Object.keys(await safe.json() as object).sort()).toEqual(["error", "kind", "request_id", "version"]);
+  expect(f.calls).toEqual(["admission", "admission", "bytes"]);
+  f.expectIsolated();
+});
+
+it("lifecycle denies release when the clock regresses after the byte read", async () => {
+  const f = fixture();
+  f.now.mockReturnValueOnce(asOf).mockReturnValueOnce(beforeRead).mockReturnValueOnce(asOf);
+  await expectProtected(await f.dispatch(request()), 403, { error: "DENIED" });
+  expect(f.calls).toEqual(["admission", "admission", "bytes"]);
+  f.expectIsolated();
+});
+
+it("lifecycle denies current-status abstention when the proof expires before release", async () => {
+  const f = fixture();
+  f.updateRow("SELECT * FROM oir_server_sessions", { expires_at: "2026-11-29T11:00:00.000Z" });
+  f.now.mockReturnValueOnce(asOf).mockReturnValueOnce(expiry);
+  const result = await f.dispatch(request(CURRENT));
+  const safe = result.clone();
+  await expectProtected(result, 403, { error: "DENIED" });
+  expect(Object.keys(await safe.json() as object).sort()).toEqual(["error", "kind", "request_id", "version"]);
   expect(f.calls).toEqual(["admission"]);
   f.expectIsolated();
 });
@@ -311,8 +429,8 @@ it.each([
 it.each([
   ["no-admission", 404, ["admission"]],
   ["tampered-retention", 404, ["admission"]],
-  ["tampered-bytes", 404, ["admission", "bytes"]],
-  ["read-error", 503, ["admission", "bytes"]],
+  ["tampered-bytes", 404, ["admission", "admission", "bytes"]],
+  ["read-error", 503, ["admission", "admission", "bytes"]],
 ] as const)("terminates %s within the protected boundary", async (variant, status, expectedCalls) => {
   const f = fixture(variant);
   await expectProtected(await f.dispatch(request()), status, {

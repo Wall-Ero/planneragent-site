@@ -37,8 +37,8 @@ function protectedSessionId(request: Request) {
   }
 }
 
-function isInstant(value: string): boolean {
-  return Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+function isInstant(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 }
 
 const maxDocumentaryBytes = 4096;
@@ -77,65 +77,125 @@ export async function conversationRequestBoundaryV1(
   if (!dependencies) return reject("SERVICE_UNAVAILABLE", 503);
 
   try {
-    const { db, sources, requested_scope } = dependencies;
-    const as_of = dependencies.now();
-    if (!isInstant(as_of)) return reject("SERVICE_UNAVAILABLE", 503);
+    const { db, sources, tenant_id, company_id } = dependencies;
+    const requested_scope = structuredClone(dependencies.requested_scope);
+    const firstAsOf = dependencies.now();
+    if (!isInstant(firstAsOf)) return reject("SERVICE_UNAVAILABLE", 503);
     const { sessions, principals } = new D1OperationalIdentityRepositories(db);
-    const session = await sessions.find(session_id);
-    if (!session || session.session_id !== session_id || session.lifecycle_state !== "ACTIVE" ||
-        !session.external_authentication_identity_id || !isInstant(session.issued_at) || !isInstant(session.expires_at) ||
-        session.issued_at > as_of || session.expires_at <= as_of) return reject("DENIED", 401);
-
     const repository = new D1ParticipationRepository(db);
-    const runtime = new OrganizationalParticipationRuntime({
-      sessions, principals,
-      participation: {
-        membershipsForPrincipal: id => repository.membershipsForPrincipal(id),
-        membershipById: id => repository.membershipById(id),
-        currentOwnerships: (id, at) => repository.currentOwnerships(id, at),
-        rolePermissions: id => repository.rolePermissions(id),
-        latestSelection: async id => {
-          const selection = await repository.latestSelection(id);
-          return selection && selection.session_id === id && isInstant(selection.selected_at) &&
-            selection.selected_at <= as_of ? selection : null;
-        },
-        select: async () => { throw new ParticipationRuntimeError("COMPANY_SELECTION_STALE"); },
-        appendAudit: event => repository.appendAudit(event),
-      },
-      ids: {
-        participationContextId: () => identifier("ParticipationContextId", crypto.randomUUID()),
-        companySelectionId: () => crypto.randomUUID(),
-        participationAuditEventId: () => crypto.randomUUID(),
-      },
-      now: () => as_of,
-    }, { executing_component: "protected.documentary.conversation" });
-    const participation = await runtime.resolve({
-      version: 1, session_id, correlation_id, claimed_principal_id: session.principal_id, causal_references: [],
-    }).catch(() => null);
-    if (!participation || participation.owning_tenant_id !== dependencies.tenant_id ||
-        participation.selected_company_id !== dependencies.company_id) return reject("DENIED", 403);
 
-    let admission: Admission | undefined;
-    let reachedSource = false;
-    const binding = await resolveDocumentaryAuthorityBindingV1(db, participation, { as_of, correlation_id, requested_scope }, {
-      mode: sources.mode,
-      async find(query) {
-        reachedSource = true;
-        const candidates = structuredClone(await sources.find(query));
-        if (candidates.length === 1) admission = candidates[0];
-        return candidates;
-      },
-    });
-    if (!binding || !admission) return reachedSource ? reject("EVIDENCE_UNAVAILABLE", 404) : reject("DENIED", 403);
-    if (intent === "CURRENT_STATUS") return response({
-      ...envelope, outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
-      text: "Lo stato attuale non è verificabile dalle sole evidenze storiche ammesse. Nessuna prossima attività candidata.",
-    }, 200);
+    function sessionIdentity(session: NonNullable<Awaited<ReturnType<typeof sessions.find>>>) {
+      return JSON.stringify([session.session_id, session.principal_id, session.external_authentication_identity_id,
+        session.issued_at, session.expires_at, session.assurance, session.revocation_reference]);
+    }
+
+    const resolve = async (as_of: string, expected?: Readonly<{
+      session: string; participation: string; authority_proof_ref: string;
+    }>) => {
+      const session = await sessions.find(session_id);
+      if (!session || session.session_id !== session_id || session.lifecycle_state !== "ACTIVE" ||
+          !session.external_authentication_identity_id || !isInstant(session.issued_at) || !isInstant(session.expires_at) ||
+          session.issued_at > as_of || session.expires_at <= as_of) return { denied: 401 } as const;
+      const stableSession = sessionIdentity(session);
+      if (expected && stableSession !== expected.session) return { denied: 403 } as const;
+
+      let selected: Readonly<{ id: string; at: string }> | undefined;
+      const runtime = new OrganizationalParticipationRuntime({
+        sessions: {
+          ...sessions,
+          async find(id) {
+            const current = await sessions.find(id);
+            return current?.lifecycle_state === "ACTIVE" && sessionIdentity(current) === stableSession ? current : null;
+          },
+        },
+        principals,
+        participation: {
+          membershipsForPrincipal: id => repository.membershipsForPrincipal(id),
+          membershipById: id => repository.membershipById(id),
+          currentOwnerships: (id, at) => repository.currentOwnerships(id, at),
+          rolePermissions: id => repository.rolePermissions(id),
+          latestSelection: async id => {
+            const selection = await repository.latestSelection(id);
+            if (!selection || selection.session_id !== id || !isInstant(selection.selected_at) ||
+                selection.selected_at > as_of) return null;
+            selected = { id: selection.company_selection_id, at: selection.selected_at };
+            return selection;
+          },
+          select: async () => { throw new ParticipationRuntimeError("COMPANY_SELECTION_STALE"); },
+          appendAudit: event => repository.appendAudit(event),
+        },
+        ids: {
+          participationContextId: () => identifier("ParticipationContextId", crypto.randomUUID()),
+          companySelectionId: () => crypto.randomUUID(),
+          participationAuditEventId: () => crypto.randomUUID(),
+        },
+        now: () => as_of,
+      }, { executing_component: "protected.documentary.conversation" });
+      const participation = await runtime.resolve({
+        version: 1, session_id, correlation_id, claimed_principal_id: session.principal_id, causal_references: [],
+      }).catch(() => null);
+      if (!participation || !selected || participation.owning_tenant_id !== tenant_id ||
+          participation.selected_company_id !== company_id) return { denied: 403 } as const;
+      // A new resolution has a fresh context ID and audit time. Neither identifies the authorized relationship.
+      const stableParticipation = JSON.stringify([
+        participation.session_id, participation.principal_id, participation.membership_id,
+        participation.membership_state_version, participation.owning_tenant_id, participation.selected_company_id,
+        participation.ownership_reference, participation.company_selection_reference, selected.id, selected.at,
+      ]);
+      if (expected && stableParticipation !== expected.participation) return { denied: 403 } as const;
+
+      let admission: Admission | undefined;
+      let reachedSource = false;
+      const binding = await resolveDocumentaryAuthorityBindingV1(db, participation, {
+        as_of, correlation_id, requested_scope, expected_authority_proof_ref: expected?.authority_proof_ref,
+      }, {
+        mode: sources.mode,
+        async find(query) {
+          reachedSource = true;
+          const candidates = structuredClone(await sources.find(query));
+          if (candidates.length === 1) admission = candidates[0];
+          return candidates;
+        },
+      });
+      if (!binding || !admission) return { denied: reachedSource ? 404 : 403 } as const;
+      return { binding, admission, stableSession, stableParticipation } as const;
+    };
+
+    const initial = await resolve(firstAsOf);
+    if ("denied" in initial) return reject(initial.denied === 404 ? "EVIDENCE_UNAVAILABLE" : "DENIED", initial.denied);
+    const { admission, binding, stableSession, stableParticipation } = initial;
+    const expected = {
+      session: stableSession, participation: stableParticipation, authority_proof_ref: binding.authority_proof_ref,
+    };
+    let lastAsOf = firstAsOf;
+    const revalidate = async () => {
+      const as_of = dependencies.now();
+      if (!isInstant(as_of) || as_of < lastAsOf) return false;
+      lastAsOf = as_of;
+      const current = await resolve(as_of, expected);
+      if ("denied" in current) return false;
+      // The OAG proof commits to the actor and its binding. The reverified retention ID
+      // commits to the original cutoff, evaluation time, scope, digest and provenance.
+      return current.binding.admission_ref === binding.admission_ref &&
+        current.binding.documentary_ref === binding.documentary_ref &&
+        current.binding.source_identity_ref === binding.source_identity_ref &&
+        current.binding.source_snapshot_ref === binding.source_snapshot_ref &&
+        current.binding.expected_sha256 === binding.expected_sha256 &&
+        current.binding.retention_id === binding.retention_id;
+    };
+    if (intent === "CURRENT_STATUS") {
+      if (!await revalidate()) return reject("DENIED", 403);
+      return response({
+        ...envelope, outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
+        text: "Lo stato attuale non è verificabile dalle sole evidenze storiche ammesse. Nessuna prossima attività candidata.",
+      }, 200);
+    }
 
     const { entry } = await retrieveCanonicalDocumentaryEvidenceV1(admission.retention, binding.documentary_ref, {
-      tenant_id: participation.owning_tenant_id, evaluation_scope: admission.evaluation_scope,
+      tenant_id, evaluation_scope: admission.evaluation_scope,
       retention_id: binding.retention_id, composition: null,
     });
+    if (!await revalidate()) return reject("DENIED", 403);
     const original = await dependencies.readHistoricalBytes(binding);
     if (!original?.length || original.length > maxDocumentaryBytes) return reject("EVIDENCE_UNAVAILABLE", 404);
     const bytes = Uint8Array.from(original);
@@ -145,6 +205,7 @@ export async function conversationRequestBoundaryV1(
     const historicalText = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
     if (!historicalText) return reject("EVIDENCE_UNAVAILABLE", 404);
 
+    if (!await revalidate()) return reject("DENIED", 403);
     return response({
       ...envelope, outcome: "HISTORICAL_OBSERVATION", current_next_step_candidate_id: null,
       acquired_at: entry.documentary_acquired_at, provenance_refs: binding.provenance_refs,

@@ -20,6 +20,7 @@ import { onboardingRoutes } from "./onboarding/routes.onboarding";
 
 import type { Env } from "./types/env";
 import { trustSovereigntyReadinessResponse } from "./cryptography/release/trust.sovereignty.readiness.route";
+import { conversationRequestBoundaryV1 } from "./conversation/protected.documentary.conversation.route.v1";
 import { anonymousVisionConversationRouteV1 } from "./conversation/anonymous.vision.conversation.route.v1";
 import { emailOwnershipRouteV1 } from "./operational-identity/email/email.ownership.route.v1";
 import { emailResendRelayRouteV1 } from "./operational-identity/email/email.resend.relay.route.v1";
@@ -38,7 +39,8 @@ export default {
       const url = new URL(req.url);
 
       if (url.pathname === "/conversation") {
-        return anonymousVisionConversationRouteV1(req, env, ctx ? { wait_until: task => ctx.waitUntil(task) } : {});
+        return conversationRequestBoundaryV1(req, publicRequest =>
+          anonymousVisionConversationRouteV1(publicRequest, env, ctx ? { wait_until: task => ctx.waitUntil(task) } : {}));
       }
       if (url.pathname === "/identity/email/challenge" || url.pathname === "/identity/email/verify") {
         return emailOwnershipRouteV1(req, env);

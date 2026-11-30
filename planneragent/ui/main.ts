@@ -15,6 +15,7 @@ import {
 import { renderCognitionContour, renderLateralChassis } from "./presentation/cockpit.decorations";
 import { setupCockpitViewport } from "./presentation/cockpit.viewport";
 import { AnonymousConversationClientV1 } from "./conversation.client";
+import { selectProtectedDocumentaryIntentV1 } from "../core/src/conversation/protected.documentary.conversation.contracts.v1";
 import { beginConversationExchangeV1, completeConversationExchangeV1, createConversationTranscriptV1, failConversationExchangeV1, positionConversationTurnAtStartV1, trimConversationExchangesV1, type ConversationExchangeV1 } from "./conversation.transcript";
 import { IdentityClientV1 } from "./identity.client";
 import { createIdentityModalV1 } from "./identity.modal";
@@ -41,11 +42,49 @@ async function bootstrap(){const root=document.querySelector<HTMLElement>("#app"
  </main></div></div>`;
  const composer=root.querySelector<HTMLFormElement>(".composer"),message=composer?.querySelector<HTMLInputElement>("#message"),action=composer?.querySelector<HTMLButtonElement>(".composer-action"),conversation=root.querySelector<HTMLElement>(".conversation"),invitation=conversation?.querySelector<HTMLElement>(".conversation-invitation");
  const client=new AnonymousConversationClientV1();
- const identityControl=root.querySelector<HTMLButtonElement>(".identity-control"),syncIdentity=(value=getSession())=>{if(identityControl){identityControl.dataset.accountState=value.status;identityControl.ariaLabel=`Identity (${value.status})`;identityControl.textContent=identityControlLabelV1(value);}},acceptSession=(value:ReturnType<typeof getSession>)=>{projectServerSession(value);syncIdentity();};identityControl?.addEventListener("click",()=>root.append(createIdentityModalV1(document,identity,getSession(),acceptSession)));syncIdentity();
- let generating=false;
+ const identityControl=root.querySelector<HTMLButtonElement>(".identity-control");
+ let generating=false, sessionGeneration=0;
  let transcript:HTMLElement|undefined,exchanges:ConversationExchangeV1[]=[];
  const syncComposer=()=>{if(!composer||!message||!action)return;const ready=message.value.trim().length>0;composer.dataset.chatState=generating?"generating":ready?"ready-to-send":"empty";action.hidden=!generating&&!ready;action.textContent=generating?"\u25a0":"\u2191";action.ariaLabel=generating?"Stop response":"Send message";action.title=action.ariaLabel;};
- const send=async()=>{if(!message||!conversation||generating)return;const text=message.value.trim();if(!text)return;invitation?.remove();if(!transcript){transcript=createConversationTranscriptV1(document);conversation.append(transcript);conversation.classList.add("conversation-transcript-mode");}let exchange=beginConversationExchangeV1(document,transcript,text);exchanges.push(exchange);generating=true;syncComposer();const result=await client.send(text);generating=false;if(result.status==="RESPONSE"){exchange=completeConversationExchangeV1(document,exchange,result.response.text);message.value="";}else{exchange=failConversationExchangeV1(exchange);}const index=exchanges.findIndex(({element})=>element===exchange.element);if(index>=0)exchanges[index]=exchange;exchanges=trimConversationExchangesV1(exchanges);if(exchange.assistantTurn)positionConversationTurnAtStartV1(transcript,exchange.assistantTurn);syncComposer();};
+ const syncIdentity=(value=getSession())=>{
+  if(identityControl){identityControl.dataset.accountState=value.status;identityControl.ariaLabel=`Identity (${value.status})`;identityControl.textContent=identityControlLabelV1(value);}
+ };
+ const acceptSession=(value:ReturnType<typeof getSession>)=>{
+  sessionGeneration++;
+  client.reset();
+  generating=false;
+  exchanges=exchanges.filter(({element,state})=>{
+   if(element.dataset.protectedDocumentary==="true" || state==="PENDING"){element.remove();return false;}
+   return true;
+  });
+  if(message)message.value="";
+  projectServerSession(value);
+  syncIdentity();
+  syncComposer();
+ };
+ identityControl?.addEventListener("click",()=>root.append(createIdentityModalV1(document,identity,getSession(),acceptSession)));
+ syncIdentity();
+ const send=async()=>{
+  if(!message||!conversation||generating)return;
+  const text=message.value.trim();if(!text)return;
+  invitation?.remove();
+  if(!transcript){transcript=createConversationTranscriptV1(document);conversation.append(transcript);conversation.classList.add("conversation-transcript-mode");}
+  let exchange=beginConversationExchangeV1(document,transcript,text);
+  if(selectProtectedDocumentaryIntentV1(text))exchange.element.dataset.protectedDocumentary="true";
+  exchanges.push(exchange);
+  const generation=sessionGeneration;
+  generating=true;syncComposer();
+  const result=await client.send(text);
+  if(generation!==sessionGeneration)return;
+  if(result.status!=="STALE")generating=false;
+  if(result.status==="RESPONSE"){exchange=completeConversationExchangeV1(document,exchange,result.response.text);message.value="";}
+  else{exchange=failConversationExchangeV1(exchange);}
+  const index=exchanges.findIndex(({element})=>element===exchange.element);
+  if(index>=0)exchanges[index]=exchange;
+  exchanges=trimConversationExchangesV1(exchanges);
+  if(exchange.assistantTurn)positionConversationTurnAtStartV1(transcript,exchange.assistantTurn);
+  syncComposer();
+ };
  composer?.addEventListener("submit",event=>{event.preventDefault();void send();});
  message?.addEventListener("input",syncComposer);
  action?.addEventListener("click",()=>{if(generating){client.stop();generating=false;syncComposer();return;}void send();});

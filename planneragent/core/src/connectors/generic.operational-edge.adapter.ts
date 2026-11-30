@@ -6,6 +6,41 @@ export const OPERATIONAL_EDGE_PROFILE = "GENERIC_READ_ONLY_OPERATIONAL_EDGE_V1" 
 export const OPERATIONAL_EDGE_PROFILE_VERSION = "1" as const;
 export const OPERATIONAL_EDGE_REPRESENTATION = "GENERIC_OPERATIONAL_EDGE_OBSERVATIONS_V1" as const;
 
+export type OperationalEdgeSnapshotV2 = Readonly<{
+  revision_ref: string;
+  source_snapshot_ref: string;
+  expected_sha256: string;
+}>;
+
+export type OperationalEdgeReadAdmissionV2 = OperationalEdgeSnapshotV2 & Readonly<{
+  now(): number;
+  revalidate(): Promise<void>;
+  // A trusted source parser may normalize the verified original bytes in process.
+  normalization_ref?: string;
+  decode?(bytes: Uint8Array): Promise<unknown>;
+}>;
+
+const governedReads = new WeakMap<ConnectorExecutionAccess, OperationalEdgeReadAdmissionV2>();
+const verifiedSnapshots = new WeakMap<object, Readonly<{
+  access: ConnectorExecutionAccess;
+  revision_ref: string;
+  source_snapshot_ref: string;
+  byte_digest: string;
+  acquired_at: string;
+  derivation?: Readonly<{ normalization_ref: string; normalized_digest: string }>;
+}>>();
+
+export function bindOperationalEdgeReadV2(access: ConnectorExecutionAccess, admission: OperationalEdgeReadAdmissionV2) {
+  governedReads.set(access, Object.freeze({ ...admission }));
+}
+
+export function readVerifiedOperationalEdgeSnapshotV2(output: object, access: ConnectorExecutionAccess) {
+  const receipt = verifiedSnapshots.get(output);
+  if (receipt?.access !== access) return undefined;
+  const { access: _access, ...snapshot } = receipt;
+  return snapshot;
+}
+
 export type OperationalEdgeConnectorConfig = Readonly<{
   profile: typeof OPERATIONAL_EDGE_PROFILE;
   profileVersion: typeof OPERATIONAL_EDGE_PROFILE_VERSION;
@@ -36,6 +71,10 @@ export type OperationalEdgeFailure =
 
 const CONNECTOR_ID = "operational-edge-production-rest";
 const IDENTITY_ID = "connector-identity:operational-edge-production-rest";
+async function digestBytes(bytes: Uint8Array) {
+  const digest = await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes));
+  return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
+}
 const DEFAULT_MAX_RESPONSE_BYTES = 1_000_000;
 const DEFAULT_MAX_OBSERVATIONS = 10_000;
 const MAX_JSON_DEPTH = 16;
@@ -126,17 +165,30 @@ export function createOperationalEdgeConnector(input: OperationalEdgeConnectorCo
       if (["POST", "PUT", "PATCH", "DELETE"].includes(String(payload?.method).toUpperCase())) fail("EDGE_WRITE_OPERATION_PROHIBITED");
       if (capabilityId !== READ_EDGE_OBSERVATIONS.id || Object.keys(payload ?? {}).length !== 0) fail("EDGE_CAPABILITY_PAYLOAD_MISMATCH");
       assertAdmission(config, access);
+      const governed = governedReads.get(access);
+      if (governed) await governed.revalidate();
       const response = await fetchWithTimeout(dependencies, `${config.baseUrl}${config.observationsPath}`, { method: "GET", redirect: "error", headers: { Accept: "application/json", Authorization: `Bearer ${access.credential.secret}`, "X-PlannerAgent-Tenant": access.workload.tenantId, "X-PlannerAgent-Data-Access-Context": access.dataPolicyAdmission.context.contextId } }, config.requestTimeoutMs);
       if (response.status >= 300 && response.status < 400) fail("EDGE_REDIRECT_PROHIBITED");
       if (!response.ok) fail("EDGE_ACQUISITION_FAILED");
       if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) fail("EDGE_CONTENT_TYPE_INVALID");
       const declared = Number(response.headers.get("content-length")); if (Number.isFinite(declared) && declared > config.maxResponseBytes!) fail("EDGE_RESPONSE_TOO_LARGE");
       const bytes = await readBounded(response, config.maxResponseBytes!);
+      const acquiredAt = governed ? new Date(governed.now()).toISOString() : undefined;
+      let byteDigest: string | undefined;
+      if (governed) {
+        await governed.revalidate();
+        byteDigest = await digestBytes(bytes);
+        if (byteDigest !== governed.expected_sha256) fail("EDGE_ACQUISITION_FAILED");
+      }
       let text: string; try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes); } catch { return fail("EDGE_SCHEMA_INVALID"); }
       if (/:\s*(?:NaN|[+-]?Infinity)(?:\s*[,}])/i.test(text)) fail("EDGE_VALUE_TYPE_INVALID");
-      let body: unknown; try { body = JSON.parse(text); } catch { return fail("EDGE_SCHEMA_INVALID"); }
+      let body: unknown; try { body = governed?.decode ? await governed.decode(Uint8Array.from(bytes)) : JSON.parse(text); } catch { return fail("EDGE_SCHEMA_INVALID"); }
       if (!body || typeof body !== "object" || Array.isArray(body)) fail("EDGE_SCHEMA_INVALID");
-      const envelope = body as Record<string, unknown>; closed(envelope, ["schema_version", "source_system", "observations"]);
+      const envelope = body as Record<string, unknown>; closed(envelope, governed
+        ? ["schema_version", "source_system", "observations", "revision_ref", "source_snapshot_ref"]
+        : ["schema_version", "source_system", "observations"]);
+      if (governed && (envelope.revision_ref !== governed.revision_ref ||
+          envelope.source_snapshot_ref !== governed.source_snapshot_ref)) fail("EDGE_SOURCE_CONTRADICTION");
       if (envelope.schema_version !== OPERATIONAL_EDGE_REPRESENTATION) fail(typeof envelope.schema_version === "string" ? "EDGE_PROFILE_VERSION_UNSUPPORTED" : "EDGE_REQUIRED_FIELD_MISSING");
       if (requiredString(envelope, "source_system") !== config.sourceSystem) fail("EDGE_SOURCE_CONTRADICTION");
       if (!Array.isArray(envelope.observations)) fail("EDGE_REQUIRED_FIELD_MISSING");
@@ -150,12 +202,26 @@ export function createOperationalEdgeConnector(input: OperationalEdgeConnectorCo
         if (!("payload" in observation) || !observation.payload || typeof observation.payload !== "object" || Array.isArray(observation.payload)) fail("EDGE_VALUE_TYPE_INVALID");
         validateJson(observation.payload, { nodes: 0 }); return freeze(structuredClone(observation));
       });
-      return freeze({ sourceRepresentation: OPERATIONAL_EDGE_REPRESENTATION, sourceRepresentationVersion: "1", providerProfile: OPERATIONAL_EDGE_PROFILE,
-        acquisition: { acquisitionReference: access.dataPolicyAdmission.context.contextId, acquiredAt: new Date(dependencies.now()).toISOString(), tenantId: config.tenantId,
+      const output = freeze({ sourceRepresentation: OPERATIONAL_EDGE_REPRESENTATION, sourceRepresentationVersion: "1", providerProfile: OPERATIONAL_EDGE_PROFILE,
+        acquisition: { acquisitionReference: access.dataPolicyAdmission.context.contextId, acquiredAt: acquiredAt ?? new Date(dependencies.now()).toISOString(), tenantId: config.tenantId,
           companyId: config.companyId, ownerId: config.ownerId, sourceSystem: config.sourceSystem, sourceRegion: config.sourceRegion, connectorIdentityId: IDENTITY_ID,
           connectorRevision: access.dataPolicyAdmission.connectorRevision, authorizationReference: access.dataPolicyAdmission.authorizationReference,
           capabilityId, transportEvidence: access.dataPolicyAdmission.context.transportEvidence, encryptionEvidence: access.dataPolicyAdmission.context.encryptionEvidence },
         observations: freeze(observations) });
+      if (governed && byteDigest && acquiredAt) {
+        const derivation = governed.normalization_ref && governed.decode ? freeze({
+          normalization_ref: governed.normalization_ref,
+          normalized_digest: await digestBytes(new TextEncoder().encode(JSON.stringify({
+            schema_version: OPERATIONAL_EDGE_REPRESENTATION, source_system: config.sourceSystem,
+            revision_ref: governed.revision_ref, source_snapshot_ref: governed.source_snapshot_ref, observations,
+          }))),
+        }) : undefined;
+        verifiedSnapshots.set(output, Object.freeze({
+          access, revision_ref: governed.revision_ref, source_snapshot_ref: governed.source_snapshot_ref,
+          byte_digest: byteDigest, acquired_at: acquiredAt, ...(derivation ? { derivation } : {}),
+        }));
+      }
+      return output;
     } }) as IndustrialConnector;
 }
 

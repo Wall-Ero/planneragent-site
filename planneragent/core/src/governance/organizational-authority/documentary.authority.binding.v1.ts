@@ -17,6 +17,7 @@ type DocumentaryRequestV1 = Readonly<{
 	correlation_id: string;
 	as_of: string;
 	requested_scope: OrganizationalResponsibilityScopeV1;
+	expected_authority_proof_ref?: string;
 }>;
 
 export type SyntheticDocumentaryAdmissionV1 = Readonly<{
@@ -88,7 +89,9 @@ export async function resolveDocumentaryAuthorityBindingV1(
 				version: 1, oag_actor_id, principal_id, tenant_id, company_id, as_of, correlation_id,
 				requested_domain: requested_scope.domain, requested_scope, causal_references: [participation_context_id],
 			});
-		if (proof.version !== 1 || proof.principal_id !== principal_id || proof.membership_id !== membership_id ||
+		if (proof.version !== 1 ||
+          (request.expected_authority_proof_ref !== undefined && proof.authority_proof_id !== request.expected_authority_proof_ref) ||
+          proof.principal_id !== principal_id || proof.membership_id !== membership_id ||
 			proof.oag_actor_id !== oag_actor_id || proof.oag_actor_binding_id !== oag_actor_binding_id ||
 			proof.tenant_id !== tenant_id || proof.company_id !== company_id || proof.eligibility_state !== 'ELIGIBLE' ||
 			proof.invalidation_reasons.length || !instant(proof.issued_at) || !instant(proof.expires_at) ||

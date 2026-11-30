@@ -1,3 +1,4 @@
+import { OPERATIONAL_EDGE_REPRESENTATION } from "../connectors/generic.operational-edge.adapter";
 import { createHash } from "node:crypto";
 import { verifyOperationalSignalEvaluationScopeV1, type OperationalSignalScopeBindingV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 import { createOperationalSubjectRefV1 } from "../cognition/canonical.operational.roles.v1";
@@ -6,11 +7,11 @@ import { deepFreeze } from "../governance/organizational-representation/organiza
 import { READ_EDGE_OBSERVATIONS } from "../industrial/capabilities";
 import { isConnectorIdentityCoherent, type ConnectorAccessServices, type ConnectorIdentity, type WorkloadIdentityEvidence } from "../industrial/connector.access";
 import type { OrganizationalResponsibilityScopeV1 } from "../operational-identity/contracts/track-b.v1";
-import type { ParticipationResolutionRequestV1 } from "../operational-identity/participation/participation.contracts.v1";
+import type { ParticipationResolutionRequestV1, ResolvedOperationalParticipationV1 } from "../operational-identity/participation/participation.contracts.v1";
 import type { OrganizationalParticipationRuntime } from "../operational-identity/participation/participation.runtime.v1";
 import {
   createGovernedOperationalRepresentationV2, resolvePersistentRepresentationScopeV2,
-  type PersistentRepresentationGrantV2,
+  type PersistentRepresentationGrantV2, type PersistentReadAdmissionV2, type PersistentReadResolverV2,
 } from "./governed.operational.representation.v1";
 
 const stream = "DEV-02";
@@ -93,7 +94,7 @@ function parseTask(value: unknown, allowedStates: readonly string[], acquiredAt:
     throw new Error("WORK_REGISTRY_INVALID_TASK");
   }
   if ((observed_at !== undefined && (!isInstant(observed_at) || observed_at > acquiredAt)) ||
-      (effective_from !== undefined && (!isInstant(effective_from) || effective_from !== observed_at)) ||
+      (effective_from !== undefined && !isInstant(effective_from)) ||
       (effective_until !== undefined && (!isInstant(effective_until) || !effective_from || effective_until <= effective_from))) {
     throw new Error("WORK_REGISTRY_INVALID_TASK_TIME");
   }
@@ -145,85 +146,131 @@ export function createWorkRegistrySourceAdmissionResolverV1(configuration: Confi
   const config = deepFreeze(structuredClone(configuration));
   const { profile, requested_scope, connector } = config;
 
-  return async function resolveWorkRegistrySourceAdmissionV1(input: RequestV1) {
+  async function open(input: RequestV1, expected?: Readonly<{
+    participation: ResolvedOperationalParticipationV1; authorityProof: string;
+  }>) {
+    const request = deepFreeze(structuredClone(input));
+    const { evaluation, workload, acquisition_context_ref } = request;
+    const { scope, evidence_as_of, evaluated_at } = evaluation;
+    const representation = await createGovernedOperationalRepresentationV2(config.representation);
+    const tenant = representation.tenant_id, company = representation.company_id;
+    if (dependencies.sources.mode !== "SYNTHETIC_OFFLINE_ONLY" ||
+        evaluation.version !== 1 || scope.scope_type !== "REQUEST_DATASET" ||
+        scope.request_id !== request.participation.correlation_id || scope.company_id !== company ||
+        scope.domain !== requested_scope.domain || representation.domain_ref !== `domain:${scope.domain}` ||
+        representation.governed_scope_ref !== perimeter || profile.profile_digest !== representation.profile_digest ||
+        requested_scope.scopes.length !== 1 || requested_scope.scopes[0] !== stream ||
+        requested_scope.intents.length !== 1 || requested_scope.intents[0] !== "INFORM" ||
+        !isRef(acquisition_context_ref) || !isInstant(evidence_as_of) ||
+        !isInstant(evaluated_at) || evidence_as_of > evaluated_at) return null;
+    await verifyOperationalSignalEvaluationScopeV1(scope, { request_id: request.participation.correlation_id, company_id: company });
+
+    const participation = await dependencies.participation.resolve(request.participation);
+    const now = dependencies.now();
+    if (!isInstant(now) || evaluated_at > now) return null;
+    if (participation.session_id !== request.participation.session_id ||
+        participation.correlation_id !== scope.request_id || participation.selected_company_id !== company ||
+        participation.owning_tenant_id !== tenant) return null;
+
+    const prior = expected?.participation;
+    if (prior && (participation.principal_id !== prior.principal_id ||
+        participation.membership_id !== prior.membership_id ||
+        participation.membership_state_version !== prior.membership_state_version ||
+        participation.ownership_reference !== prior.ownership_reference ||
+        participation.company_selection_reference !== prior.company_selection_reference)) return null;
+
+    let admission: AdmissionV1 | undefined;
+    const authorization = await resolveDocumentaryAuthorityBindingV1(dependencies.db, participation, {
+      as_of: now, correlation_id: scope.request_id, requested_scope,
+      expected_authority_proof_ref: expected?.authorityProof,
+    }, {
+      mode: "SYNTHETIC_OFFLINE_ONLY",
+      find: async () => {
+        const records = await dependencies.sources.find(Object.freeze({
+          tenant_id: tenant, company_id: company, governed_scope_ref: perimeter,
+          source_identity_ref: representation.source_identity_ref, source_snapshot_ref: scope.source_snapshot_ref,
+          request_id: scope.request_id,
+        }));
+        if (records.length !== 1 || !records[0]) return [];
+        const selected = deepFreeze(structuredClone(records[0]));
+        if (selected.lifecycle !== "ACTIVE" || !isInstant(selected.valid_from) || !isInstant(selected.valid_until) ||
+            selected.valid_from > now || selected.valid_until <= now || typeof selected.historical_only !== "boolean" ||
+            !isRef(selected.revision_ref) || !isPositiveInteger(selected.task_sheet_id) || selected.tenant_id !== tenant || selected.company_id !== company ||
+            selected.governed_scope_ref !== perimeter || selected.source_identity_ref !== representation.source_identity_ref ||
+            selected.representation_id !== representation.representation_id || selected.profile_digest !== profile.profile_digest ||
+            selected.source_snapshot_ref !== scope.source_snapshot_ref) return [];
+        admission = selected;
+        return [{ ...selected, requested_scope, evaluation_scope: evaluation }];
+      },
+    });
+    if (!authorization || !admission || authorization.source_identity_ref !== admission.source_identity_ref) return null;
+    const retained = admission.retention.entries.find(entry => entry.documentary_ref === authorization.documentary_ref);
+    if (!retained) return null;
+
+    if (!isConnectorIdentityCoherent(connector.connectorId, connector) ||
+        connector.identityId !== representation.source_binding_ref ||
+        workload.tenantId !== tenant || workload.workloadId !== config.workload_id) return null;
+    const authenticated = await dependencies.access.authenticateWorkload(workload);
+    if (!authenticated || authenticated.workloadId !== workload.workloadId || authenticated.tenantId !== tenant ||
+        !isRef(authenticated.authenticationId) ||
+        await dependencies.access.authorizeConnectorUse({
+          workload: authenticated, connectorIdentity: connector, capability: READ_EDGE_OBSERVATIONS,
+        }) !== true) return null;
+    const credential = await dependencies.access.resolveConnectorCredential(connector.credentialReference);
+    if (!credential || credential.credentialReference !== connector.credentialReference ||
+        typeof credential.secret !== "string" || !credential.secret.length) return null;
+
+    return {
+      representation, tenant, company, evaluation, scope, evidence_as_of, evaluated_at, workload,
+      acquisition_context_ref, admission, authorization, retained, authenticated, participation,
+      credentialReference: credential.credentialReference, credentialSecret: credential.secret,
+    };
+  }
+
+  async function prepare(input: RequestV1) {
+    const request = deepFreeze(structuredClone(input));
+    const opened = await open(request);
+    if (!opened) return null;
+    const { admission, authorization, authenticated, participation } = opened;
+    const revalidate = async () => {
+      const current = await open(request, { participation, authorityProof: authorization.authority_proof_ref });
+      return !!current &&
+        current.authenticated.authenticationId === authenticated.authenticationId &&
+        current.credentialReference === opened.credentialReference && current.credentialSecret === opened.credentialSecret &&
+        current.admission.admission_ref === admission.admission_ref &&
+        current.admission.documentary_ref === admission.documentary_ref &&
+        current.admission.retention_id === admission.retention_id &&
+        current.admission.revision_ref === admission.revision_ref &&
+        current.admission.expected_sha256 === admission.expected_sha256 &&
+        current.admission.historical_only === admission.historical_only &&
+        current.admission.task_sheet_id === admission.task_sheet_id &&
+        current.admission.valid_from === admission.valid_from &&
+        current.admission.valid_until === admission.valid_until;
+    };
+    return { ...opened, revalidate };
+  }
+
+  async function resolveWorkRegistrySourceAdmissionV1(input: RequestV1) {
     try {
-      const request = deepFreeze(structuredClone(input));
-      const { evaluation, workload, acquisition_context_ref } = request;
-      const { scope, evidence_as_of, evaluated_at } = evaluation;
-      const representation = await createGovernedOperationalRepresentationV2(config.representation);
-      const tenant = representation.tenant_id, company = representation.company_id;
-      if (dependencies.sources.mode !== "SYNTHETIC_OFFLINE_ONLY" ||
-          evaluation.version !== 1 || scope.scope_type !== "REQUEST_DATASET" ||
-          scope.request_id !== request.participation.correlation_id || scope.company_id !== company ||
-          scope.domain !== requested_scope.domain || representation.domain_ref !== `domain:${scope.domain}` ||
-          representation.governed_scope_ref !== perimeter || profile.profile_digest !== representation.profile_digest ||
-          requested_scope.scopes.length !== 1 || requested_scope.scopes[0] !== stream ||
-          requested_scope.intents.length !== 1 || requested_scope.intents[0] !== "INFORM" ||
-          !isRef(acquisition_context_ref) || !isInstant(evidence_as_of) ||
-          !isInstant(evaluated_at) || evidence_as_of > evaluated_at) return null;
-      await verifyOperationalSignalEvaluationScopeV1(scope, { request_id: request.participation.correlation_id, company_id: company });
-
-      const participation = await dependencies.participation.resolve(request.participation);
-      const now = dependencies.now();
-      if (!isInstant(now) || evaluated_at > now) return null;
-      if (participation.session_id !== request.participation.session_id ||
-          participation.correlation_id !== scope.request_id || participation.selected_company_id !== company ||
-          participation.owning_tenant_id !== tenant) return null;
-
-      let admission: AdmissionV1 | undefined;
-      const authorization = await resolveDocumentaryAuthorityBindingV1(dependencies.db, participation, {
-        as_of: now, correlation_id: scope.request_id, requested_scope,
-      }, {
-        mode: "SYNTHETIC_OFFLINE_ONLY",
-        find: async () => {
-          const records = await dependencies.sources.find(Object.freeze({
-            tenant_id: tenant, company_id: company, governed_scope_ref: perimeter,
-            source_identity_ref: representation.source_identity_ref, source_snapshot_ref: scope.source_snapshot_ref,
-            request_id: scope.request_id,
-          }));
-          if (records.length !== 1 || !records[0]) return [];
-          const selected = deepFreeze(structuredClone(records[0]));
-          if (selected.lifecycle !== "ACTIVE" || !isInstant(selected.valid_from) || !isInstant(selected.valid_until) ||
-              selected.valid_from > now || selected.valid_until <= now || typeof selected.historical_only !== "boolean" ||
-              !isRef(selected.revision_ref) || !isPositiveInteger(selected.task_sheet_id) || selected.tenant_id !== tenant || selected.company_id !== company ||
-              selected.governed_scope_ref !== perimeter || selected.source_identity_ref !== representation.source_identity_ref ||
-              selected.representation_id !== representation.representation_id || selected.profile_digest !== profile.profile_digest ||
-              selected.source_snapshot_ref !== scope.source_snapshot_ref) return [];
-          admission = selected;
-          return [{ ...selected, requested_scope, evaluation_scope: evaluation }];
-        },
-      });
-      if (!authorization || !admission || authorization.source_identity_ref !== admission.source_identity_ref) return null;
-      const retained = admission.retention.entries.find(entry => entry.documentary_ref === authorization.documentary_ref);
-      if (!retained) return null;
-
-      if (!isConnectorIdentityCoherent(connector.connectorId, connector) ||
-          connector.identityId !== representation.source_binding_ref ||
-          workload.tenantId !== tenant || workload.workloadId !== config.workload_id) return null;
-      const authenticated = await dependencies.access.authenticateWorkload(workload);
-      if (!authenticated || authenticated.workloadId !== workload.workloadId || authenticated.tenantId !== tenant ||
-          !isRef(authenticated.authenticationId) ||
-          await dependencies.access.authorizeConnectorUse({
-            workload: authenticated, connectorIdentity: connector, capability: READ_EDGE_OBSERVATIONS,
-          }) !== true) return null;
-      const credential = await dependencies.access.resolveConnectorCredential(connector.credentialReference);
-      if (!credential || credential.credentialReference !== connector.credentialReference ||
-          typeof credential.secret !== "string" || !credential.secret.length) return null;
-
+      const prepared = await prepare(input);
+      if (!prepared) return null;
+      const { representation, tenant, company, evaluation, scope, evidence_as_of, evaluated_at,
+        acquisition_context_ref, admission, authorization, retained, authenticated, revalidate } = prepared;
       const reference = Object.freeze({
         source_snapshot_ref: admission.source_snapshot_ref, source_identity_ref: admission.source_identity_ref,
         revision_ref: admission.revision_ref,
       });
+      if (!await revalidate()) return null;
       const original = await dependencies.sources.read(reference);
+      if (!await revalidate()) return null;
       if (!(original instanceof Uint8Array)) return null;
       const rows = await verifySnapshot(Uint8Array.from(original), admission, config, retained.documentary_acquired_at);
 
-      // The existing bridge treats observation and effective time as equal.
       const sourceTime = retained.source_observation_time;
       const eligible = !admission.historical_only && sourceTime.kind === "INSTANT" &&
         rows.every(row => row.observed_at && row.observed_at <= sourceTime.at &&
           row.effective_from && row.effective_from <= evidence_as_of &&
-          row.effective_until && now < row.effective_until);
+          row.effective_until && dependencies.now() < row.effective_until);
       const binding = eligible ? await resolvePersistentRepresentationScopeV2(representation, tenant, evaluation, {
         acquisition_context_ref, workload_id: authenticated.workloadId,
       }, async query => ({
@@ -233,6 +280,7 @@ export function createWorkRegistrySourceAdmissionResolverV1(configuration: Confi
         capability_id: "read_edge_observations",
       })) : null;
 
+      if (!await revalidate()) return null;
       return deepFreeze({
         ...reference, outcome: binding ? "STATE_BINDING_VERIFIED" as const : "DOCUMENTARY_ONLY" as const,
         mode: "SYNTHETIC_OFFLINE_ONLY" as const, binding, rows,
@@ -249,5 +297,57 @@ export function createWorkRegistrySourceAdmissionResolverV1(configuration: Confi
     } catch {
       return null;
     }
-  };
+  }
+
+  // The input carries the retained document's original evaluation. The batch supplies a new
+  // evaluation only after it acquires the exact same admitted bytes through the Edge adapter.
+  function forAcquisition(input: RequestV1): PersistentReadResolverV2 {
+    const request = deepFreeze(structuredClone(input));
+    return async query => {
+      const prepared = await prepare(request);
+      if (!prepared) return null;
+      const { admission, authorization, retained, representation, scope, evidence_as_of,
+        acquisition_context_ref, authenticated, revalidate } = prepared;
+      if (admission.historical_only || retained.source_observation_time.kind !== "INSTANT" ||
+          query.acquisition_context_ref !== acquisition_context_ref || query.workload_id !== authenticated.workloadId ||
+          query.representation_id !== representation.representation_id || query.request_id !== scope.request_id ||
+          query.scope_digest !== scope.scope_digest || query.source_snapshot_ref !== scope.source_snapshot_ref ||
+          query.evidence_as_of !== evidence_as_of) return null;
+      const observationTime = retained.source_observation_time.at;
+      return {
+        grant: {
+          ...query, representation, profile, subject_kind: subjectKind, evidence_kind: config.evidence_kind,
+          dimension_ref: config.dimension_ref, operational_state_ref: config.operational_state_ref,
+          allowed_state_refs: config.allowed_state_refs, admission_ref: authorization.admission_ref,
+          capability_id: "read_edge_observations",
+        },
+        snapshot: {
+          revision_ref: admission.revision_ref, source_snapshot_ref: admission.source_snapshot_ref,
+          expected_sha256: admission.expected_sha256,
+        },
+        authority_proof_ref: authorization.authority_proof_ref,
+        historical_only: false,
+        normalization_ref: "work-registry-source-admission:v1",
+        revalidate,
+        async decode(bytes) {
+          const rows = await verifySnapshot(bytes, admission, config, retained.documentary_acquired_at);
+          if (rows.some(row => !row.observed_at || row.observed_at > observationTime ||
+              !row.effective_from || !row.effective_until)) throw new Error("WORK_REGISTRY_STATE_TIME_UNATTESTED");
+          return {
+            schema_version: OPERATIONAL_EDGE_REPRESENTATION, source_system: admission.source_identity_ref,
+            revision_ref: admission.revision_ref, source_snapshot_ref: admission.source_snapshot_ref,
+            observations: rows.map(row => ({
+              observation_id: row.source_row_ref, source_asset_id: `${perimeter}/${row.task_id}`, observed_at: row.observed_at,
+              payload: {
+                governed_scope_ref: perimeter, source_snapshot_ref: admission.source_snapshot_ref, state_ref: row.state_ref,
+                effective_from: row.effective_from, effective_until: row.effective_until, source_row_ref: row.source_row_ref,
+              },
+            })),
+          };
+        },
+      } satisfies PersistentReadAdmissionV2;
+    };
+  }
+
+  return Object.assign(resolveWorkRegistrySourceAdmissionV1, { forAcquisition });
 }

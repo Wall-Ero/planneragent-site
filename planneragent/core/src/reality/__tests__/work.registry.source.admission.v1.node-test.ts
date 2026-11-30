@@ -1,3 +1,6 @@
+import { createOperationalEdgeConnector, OPERATIONAL_EDGE_PROFILE } from "../../connectors/generic.operational-edge.adapter";
+import { registerConnector } from "../../industrial/system.registry";
+import { executeGovernedAcquisitionEvaluationBatchV1 } from "../governed.acquisition.evaluation.batch.v1";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -129,7 +132,7 @@ function authorityFixture(variant: Partial<{
 const source = "work-registry:fixture";
 const perimeter = "project:DEV-02";
 const connector = {
-  connectorId: "fixture:edge", identityId: "fixture:edge-identity", credentialReference: "fixture:credential",
+  connectorId: "operational-edge-production-rest", identityId: "connector-identity:operational-edge-production-rest", credentialReference: "secret://test/offline",
 };
 const workload = { workloadId: "fixture:workload", tenantId: tenant, authenticationEvidence: "fixture" };
 const cutoff = "2026-11-29T09:13:00.000Z";
@@ -241,7 +244,7 @@ async function setup(options: Options = {}, authority = authorityFixture(options
   };
   const resolve = () => createWorkRegistrySourceAdmissionResolverV1(configuration, dependencies)(request);
   return { resolve, admission, dependencies, find, read, fetch, authenticateWorkload, authorizeConnectorUse,
-    resolveConnectorCredential, configuration, request, authority };
+    resolveConnectorCredential, configuration, request, authority, bytes };
 }
 
 it("revalidates persisted evidence in a new resolver and gives two revisions the same representation and Task identity", async () => {
@@ -251,7 +254,7 @@ it("revalidates persisted evidence in a new resolver and gives two revisions the
   const second = await setup({ n: 2, rows: [{ ...task, state_ref: "state:DONE", row_number: 15 }] }, first.authority);
   const two = await second.resolve();
   assert.ok(one?.binding && reopened?.binding && two?.binding);
-  expect(first.find).toHaveBeenCalledTimes(2);
+  expect(first.find).toHaveBeenCalledTimes(8);
   expect(first.read).toHaveBeenCalledTimes(2);
   expect(one.binding.binding_ref).toBe(reopened.binding.binding_ref);
   expect(one.binding).not.toBe(reopened.binding);
@@ -334,7 +337,7 @@ it.each([
   ["missing row provenance", { rows: [{ ...task, row_number: undefined }] }],
   ["unmapped state", { rows: [{ ...task, state_ref: "state:other" }] }],
   ["observation newer than capture", { rows: [{ ...task, observed_at: expiry }] }],
-  ["backdated effective time", { rows: [{ ...task, effective_from: issued }] }],
+  ["inverted effective interval", { rows: [{ ...task, effective_from: expiry, effective_until: issued }] }],
 ] satisfies [string, Options][])("rejects authenticated bytes with %s", async (_reason, options) => {
   const f = await setup(options);
   expect(await f.resolve()).toBeNull();
@@ -360,4 +363,87 @@ it.each([
   const f = await setup(options);
   expect(await f.resolve()).toMatchObject({ outcome: "DOCUMENTARY_ONLY", binding: null, grants_authority: false, grants_execution: false });
   expect(f.fetch).not.toHaveBeenCalled();
+});
+
+let serveFixture: typeof fetch;
+let edgeClock: number;
+function workRegistryBatch(f: Awaited<ReturnType<typeof setup>>, onMethod: (method: string) => void = () => {}) {
+  edgeClock = Date.parse(at);
+  const methods: string[] = [];
+  if (!serveFixture) {
+    registerConnector(createOperationalEdgeConnector({
+      profile: OPERATIONAL_EDGE_PROFILE, profileVersion: "1", baseUrl: "https://work-registry.invalid",
+      observationsPath: "/observations", tenantId: tenant, companyId: company, ownerId: "owner:fixture",
+      sourceSystem: source, sourceRegion: "EU", credentialReference: connector.credentialReference,
+      authenticationProfile: "BEARER_TOKEN_V1", requestTimeoutMs: 1000,
+    }, { fetch: (input, init) => serveFixture(input, init), now: () => edgeClock }));
+  }
+  // A per-run fetch returns the admitted raw Work Registry snapshot, not JSON reconstructed from its rows.
+  serveFixture = async (_input, init) => {
+    const method = init?.method ?? "";
+    methods.push(method);
+    onMethod(method);
+    edgeClock += 5;
+    return method === "HEAD" ? new Response(null, { status: 204 }) :
+      new Response(Uint8Array.from(f.bytes), { headers: { "content-type": "application/json" } });
+  };
+  const { evaluation, acquisition_context_ref: contextId } = f.request;
+  const run = () => executeGovernedAcquisitionEvaluationBatchV1({
+    version: 1, tenant_id: tenant, company_id: company, request_id: evaluation.scope.request_id,
+    evaluation_scope: evaluation, evidence_as_of: evaluation.evidence_as_of,
+    evidence_selection_ref: evaluation.scope.evidence_selection_ref, source_snapshot_ref: evaluation.scope.source_snapshot_ref,
+    temporal_bindings: [], representation_relationships: [], coverage: [],
+    acquisitions: [{ version: 1, acquisition_id: contextId, representation: f.configuration.representation, fact_bindings: [],
+      execution: { capability_id: "read_edge_observations", payload: {}, workload_identity: workload, data_access_context: {
+        contextId, tenantId: tenant, targetTenantId: tenant, sourceSystem: source, sourceRegion: "EU", targetRegion: "EU",
+        runtimeLocality: "TENANT_LOCAL", encryptionDomain: "EXECUTION_MEMORY",
+        transportEvidence: { contextId, connectorIdentityId: connector.identityId, scheme: "HTTPS", secure: true },
+        encryptionEvidence: { contextId, connectorIdentityId: connector.identityId, domain: "EXECUTION_MEMORY", encryptedAtRest: true, encryptedInTransit: true },
+      } },
+    }],
+  }, {
+    access_services: f.dependencies.access, adapter_options: { now: () => edgeClock },
+    persistent_scope_resolver: createWorkRegistrySourceAdmissionResolverV1(f.configuration, {
+      ...f.dependencies, now: () => new Date(edgeClock).toISOString(),
+    }).forAcquisition(f.request),
+  });
+  return { run, methods };
+}
+
+it("binds the independently retained original byte digest to normalized rows and the completed receipt", async () => {
+  const f = await setup({ rows: [{ ...task, effective_from: issued }] });
+  const previous = JSON.stringify(f.admission.retention);
+  const { run, methods } = workRegistryBatch(f);
+  const result = await run();
+  const receipt = result.adapter_execution_evidence[0];
+  expect(receipt.byte_digest).toBe(f.admission.expected_sha256);
+  expect(receipt.derivation).toMatchObject({ normalization_ref: "work-registry-source-admission:v1", normalized_digest: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+  expect(receipt.derivation?.normalized_digest).not.toBe(receipt.byte_digest);
+  expect(receipt.revision_ref).toBe(f.admission.revision_ref);
+  expect(receipt.acquired_at).not.toBe(acquired);
+  expect(result.canonical_reality.structured_evidence[0].structured_observation).toMatchObject({
+    observed_at: observed, effective_from: issued, effective_until: expiry,
+  });
+  expect(methods).toEqual(["HEAD", "GET"]);
+  expect(JSON.stringify(f.admission.retention)).toBe(previous);
+  expect(f.read).not.toHaveBeenCalled();
+});
+
+it.each(["HEAD", "GET"] as const)("revalidates the real OAG proof after %s", async method => {
+  const f = await setup();
+  const { run, methods } = workRegistryBatch(f, observedMethod => {
+    if (method !== observedMethod) return;
+    f.authority.sql.prepare("INSERT INTO oag_can_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "transition:live-fixture", "ROOT", "root:fixture", "REVOKED", null, at, "revocation:fixture", "[]");
+  });
+  await expect(run()).rejects.toThrow("GOVERNED_ACQUISITION_ADAPTER_FAILED");
+  expect(methods).toEqual(method === "HEAD" ? ["HEAD"] : ["HEAD", "GET"]);
+});
+
+it.each([{ missingProof: true }, { historical: true }] as const)("denies an inadmissible source before Edge I/O %j", async options => {
+  const f = await setup(options);
+  const { run, methods } = workRegistryBatch(f);
+  await expect(run()).rejects.toThrow("IORS_PERSISTENT_SCOPE_REQUIRED");
+  expect(methods).toEqual([]);
+  if ("missingProof" in options) expect(f.find).not.toHaveBeenCalled();
 });

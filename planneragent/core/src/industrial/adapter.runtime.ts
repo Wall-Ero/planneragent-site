@@ -1,4 +1,8 @@
 import {
+  bindOperationalEdgeReadV2, readVerifiedOperationalEdgeSnapshotV2,
+} from "../connectors/generic.operational-edge.adapter";
+import { assertPersistentReadAdmittedV2, type PersistentReadAdmissionV2 } from "../reality/governed.operational.representation.v1";
+import {
   getInvocationCandidates,
   isInvocationSnapshotCurrent,
   type ConnectorHealth,
@@ -77,14 +81,27 @@ export type AdapterRuntimeOptions = Readonly<{
   now?: () => number;
   recordDiagnostic?: (diagnostic: ConnectorRuntimeDiagnostic) => void;
   policyEvaluators?: DataPolicyEvaluators;
-  observationBinding?: object;
+  governedEdgeRead?: Readonly<{ admission: PersistentReadAdmissionV2; now(): number }>;
 }>;
 
-// Only a successful execution of the registered read-only edge adapter creates this receipt.
-const edgeAcquisitions = new WeakMap<AdapterExecutionResult, Readonly<{ workloadId: string; binding: object; output: unknown }>>();
-export function readExecutedEdgeAcquisitionV1(result: AdapterExecutionResult, workloadId: string, binding: object): unknown {
+type EdgeReceiptV2 = NonNullable<ReturnType<typeof readVerifiedOperationalEdgeSnapshotV2>>;
+type EdgeAcquisitionV2 = Readonly<{
+  binding: PersistentReadAdmissionV2;
+  receipt: EdgeReceiptV2;
+  output: unknown;
+  revalidate(): Promise<void>;
+}>;
+const edgeAcquisitions = new WeakMap<AdapterExecutionResult, EdgeAcquisitionV2>();
+
+export function readExecutedEdgeAcquisitionV2(result: AdapterExecutionResult, binding: PersistentReadAdmissionV2) {
   const acquisition = edgeAcquisitions.get(result);
-  return acquisition?.workloadId === workloadId && acquisition.binding === binding ? structuredClone(acquisition.output) : undefined;
+  return acquisition?.binding === binding ? acquisition : undefined;
+}
+
+export function consumeExecutedEdgeAcquisitionV2(result: AdapterExecutionResult, binding: PersistentReadAdmissionV2) {
+  const acquisition = readExecutedEdgeAcquisitionV2(result, binding);
+  if (acquisition) edgeAcquisitions.delete(result);
+  return acquisition;
 }
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5_000;
@@ -346,6 +363,50 @@ export async function executeAdapter(
     );
   }
 
+  const governed = options.governedEdgeRead;
+  const revalidate = async () => {
+    if (!governed) throw new Error("EDGE_ADMISSION_REQUIRED");
+    if (await governed.admission.revalidate() !== true) throw new Error("IORS_PERSISTENT_AUTHORITY_CHANGED");
+    const current = await accessServices.authenticateWorkload(input.workload_identity);
+    if (!current || current.workloadId !== executionAccess.workload.workloadId ||
+        current.tenantId !== executionAccess.workload.tenantId ||
+        current.authenticationId !== executionAccess.workload.authenticationId ||
+        await accessServices.authorizeConnectorUse({
+          workload: current, connectorIdentity: connector.identity, capability: connector.capability,
+        }) !== true) throw new Error("EDGE_ACCESS_CHANGED");
+    const credential = await accessServices.resolveConnectorCredential(connector.identity.credentialReference);
+    if (!credential || credential.credentialReference !== executionAccess.credential.credentialReference ||
+        credential.secret !== executionAccess.credential.secret || !isInvocationSnapshotCurrent(connector) ||
+        !isDataAccessAdmissionCurrent(policyAdmission, policyInput)) throw new Error("EDGE_ACCESS_CHANGED");
+    const currentPolicy = evaluateDataAccessPolicy(
+      { ...policyInput, evaluatedAt: new Date(governed.now()).toISOString() },
+      options.policyEvaluators ?? DEFAULT_DATA_POLICY_EVALUATORS,
+    );
+    if (currentPolicy.decision !== "ADMITTED" ||
+        !isDataAccessAdmissionCurrent(currentPolicy, policyInput)) throw new Error("EDGE_DATA_ADMISSION_CHANGED");
+    if (await governed.admission.revalidate() !== true) throw new Error("IORS_PERSISTENT_AUTHORITY_CHANGED");
+  };
+  if (governed) {
+    if (input.capability_id !== READ_EDGE_OBSERVATIONS.id) {
+      return denial("CONNECTOR_AUTHORIZATION_DENIED", "Governed edge capability mismatch", options);
+    }
+    try {
+      assertPersistentReadAdmittedV2(governed.admission);
+      const { grant } = governed.admission;
+      if (grant.workload_id !== workload.workloadId || grant.representation.tenant_id !== workload.tenantId ||
+          grant.representation.source_binding_ref !== connector.identity.identityId ||
+          grant.representation.source_identity_ref !== policyAdmission.context.sourceSystem ||
+          grant.acquisition_context_ref !== policyAdmission.context.contextId) throw new Error("EDGE_ACCESS_CHANGED");
+      await revalidate();
+      bindOperationalEdgeReadV2(executionAccess, {
+        ...governed.admission.snapshot, now: governed.now, revalidate,
+        normalization_ref: governed.admission.normalization_ref, decode: governed.admission.decode,
+      });
+    } catch (error) {
+      return denial("CONNECTOR_AUTHORIZATION_DENIED", "Governed edge read no longer authorized", options, "ACCESS", connector.identity.identityId, error);
+    }
+  }
+
   let health: ConnectorHealth;
   try {
     health = await connector.health();
@@ -456,12 +517,12 @@ export async function executeAdapter(
     output: execution.output,
     executed_at: new Date(now).toISOString(),
   });
-  if (input.capability_id === READ_EDGE_OBSERVATIONS.id && options.observationBinding) {
-    try {
-      edgeAcquisitions.set(result, { workloadId: workload.workloadId, binding: options.observationBinding, output: structuredClone(result.output) });
-    } catch {
-      // An uncopyable envelope is ineligible for canonical edge observation.
-    }
+  if (governed) {
+    const receipt = readVerifiedOperationalEdgeSnapshotV2(execution.output, executionAccess);
+    if (!receipt) return denial("CONNECTOR_RUNTIME_INTEGRITY_FAILED", "Verified edge receipt required", options);
+    edgeAcquisitions.set(result, Object.freeze({
+      binding: governed.admission, receipt: Object.freeze(receipt), output: execution.output, revalidate,
+    }));
   }
   return result;
 }

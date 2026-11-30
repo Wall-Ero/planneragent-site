@@ -1,8 +1,8 @@
 import { createOperationalObservationRefV1, createOperationalSubjectRefV1 } from "../cognition/canonical.operational.roles.v1";
 import { OPERATIONAL_EDGE_REPRESENTATION } from "../connectors/generic.operational-edge.adapter";
-import { readExecutedEdgeAcquisitionV1, type AdapterExecutionResult } from "../industrial/adapter.runtime";
+import { consumeExecutedEdgeAcquisitionV2, type AdapterExecutionResult } from "../industrial/adapter.runtime";
 import { createGovernedSubjectBindingV1 } from "./governed.multi-source.reality.alignment.v1";
-import { assertPersistentRepresentationScopeV2, type PersistentRepresentationScopeV2 } from "./governed.operational.representation.v1";
+import { assertPersistentRepresentationScopeV2, readFinalizedPersistentReadV2, type PersistentRepresentationScopeV2 } from "./governed.operational.representation.v1";
 import type { OperationalSignalScopeBindingV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 import { verifyOperationalSignalEvaluationScopeV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 import type { GovernedOperationsFactV1 } from "../industrial/preservation/governed.operational.fact.preservation.v1";
@@ -62,7 +62,7 @@ type EdgeAcquisitionEnvelope = Readonly<{
   }>;
   observations: readonly Readonly<{
     observation_id: string; source_asset_id: string; observed_at: string;
-    payload: Readonly<{ governed_scope_ref: string; source_snapshot_ref: string; state_ref: string }>;
+    payload: Readonly<{ governed_scope_ref: string; source_snapshot_ref: string; state_ref: string; effective_from: string; effective_until: string; source_row_ref: string }>;
   }>[];
 }>;
 
@@ -74,10 +74,18 @@ export async function bridgeGovernedPersistentStateAcquisitionV2(
   const r = binding.representation, scope = evaluation_scope.scope;
   await verifyOperationalSignalEvaluationScopeV1(scope, { request_id: binding.request_id, company_id: r.company_id });
   assertPersistentRepresentationScopeV2(r, execution.tenant_id, evaluation_scope, binding);
-  const envelope = readExecutedEdgeAcquisitionV1(execution, binding.workload_id, binding) as EdgeAcquisitionEnvelope | undefined;
+  const admission = readFinalizedPersistentReadV2(binding);
+  const acquisition = admission && consumeExecutedEdgeAcquisitionV2(execution, admission);
+  if (!admission || !acquisition) throw new Error("PERSISTENT_STATE_ACQUISITION_MISMATCH");
+  const { receipt } = acquisition;
+  const envelope = acquisition.output as EdgeAcquisitionEnvelope | undefined;
   const a = envelope?.acquisition;
   if (!envelope || envelope.sourceRepresentation !== OPERATIONAL_EDGE_REPRESENTATION ||
       envelope.sourceRepresentationVersion !== "1" || !a ||
+      receipt.byte_digest !== admission.snapshot.expected_sha256 || receipt.revision_ref !== admission.snapshot.revision_ref ||
+      receipt.source_snapshot_ref !== scope.source_snapshot_ref || receipt.acquired_at !== a.acquiredAt ||
+      receipt.derivation?.normalization_ref !== admission.normalization_ref ||
+      (receipt.derivation && !/^[a-f0-9]{64}$/u.test(receipt.derivation.normalized_digest)) ||
       execution.capability_id !== binding.capability_id || execution.acquisition_reference !== binding.acquisition_context_ref ||
       execution.connector_identity_id !== r.source_binding_ref || execution.source_system !== r.source_identity_ref ||
       a.tenantId !== r.tenant_id || a.companyId !== r.company_id || a.sourceSystem !== r.source_identity_ref ||
@@ -96,46 +104,55 @@ export async function bridgeGovernedPersistentStateAcquisitionV2(
 
   const observations: GovernedRepresentationObservationInputV1[] = [];
   const seen = new Set<string>();
+  const sourceRows = new Set<string>();
   const prefix = `${r.governed_scope_ref}/`;
   const provenance_refs = refs([a.acquisitionReference, a.authorizationReference, scope.source_snapshot_ref,
-    binding.admission_ref, ...r.provenance_refs], "PERSISTENT_STATE_PROVENANCE_REQUIRED");
+    binding.admission_ref, admission.authority_proof_ref, receipt.revision_ref, `sha256:${receipt.byte_digest}`, ...r.provenance_refs], "PERSISTENT_STATE_PROVENANCE_REQUIRED");
   for (const row of envelope.observations) {
     const observed_at = instant(row.observed_at, "PERSISTENT_STATE_TIME_INVALID");
-    if (observed_at > evidence_as_of || observed_at > acquired_at || !row.observation_id || seen.has(row.observation_id) ||
+    const effective_from = instant(row.payload?.effective_from, "PERSISTENT_STATE_TIME_INVALID");
+    const effective_until = instant(row.payload?.effective_until, "PERSISTENT_STATE_TIME_INVALID");
+    if (effective_from > evidence_as_of || effective_until <= evaluated_at ||
+        effective_until <= effective_from) throw new Error("PERSISTENT_STATE_NOT_CURRENT");
+    const sourceRow = row.payload?.source_row_ref;
+    if (!sourceRow?.trim() || sourceRows.has(sourceRow) || observed_at > evidence_as_of || observed_at > acquired_at || !row.observation_id || seen.has(row.observation_id) ||
         typeof row.source_asset_id !== "string" || !row.source_asset_id.startsWith(prefix) ||
         !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(row.source_asset_id.slice(prefix.length)) ||
-        !row.payload || Object.keys(row.payload).length !== 3 || row.payload.governed_scope_ref !== r.governed_scope_ref ||
+        !row.payload || Object.keys(row.payload).length !== 6 || row.payload.governed_scope_ref !== r.governed_scope_ref ||
         row.payload.source_snapshot_ref !== scope.source_snapshot_ref || !binding.allowed_state_refs.includes(row.payload.state_ref)) {
       throw new Error("PERSISTENT_STATE_OBSERVATION_INVALID");
     }
     seen.add(row.observation_id);
+    sourceRows.add(sourceRow);
+    const rowProvenance = refs([...provenance_refs, sourceRow], "PERSISTENT_STATE_PROVENANCE_REQUIRED");
     const subject = await createOperationalSubjectRefV1({
       version: 1, tenant_id: r.tenant_id, company_id: r.company_id, profile: binding.profile,
       subject_kind: binding.subject_kind, subject_ref: row.source_asset_id,
     });
-    const fact_digest = await sha({ row, acquired_at, provenance_refs, binding_ref: binding.binding_ref,
+    const fact_digest = await sha({ row, receipt, provenance_refs: rowProvenance, binding_ref: binding.binding_ref,
       representation_id: r.representation_id, connector_revision: execution.connector_revision });
     const observation_ref = `governed-state-observation:v2:sha256:${fact_digest}`;
     const lineage = refs([binding.binding_ref, observation_ref, `sha256:${fact_digest}`, ...r.causal_lineage_refs], "PERSISTENT_STATE_LINEAGE_REQUIRED");
     const role = await createOperationalObservationRefV1({
-      version: 1, subject, scope_ref: scope.scope_id, evidence_refs: [observation_ref], provenance_refs,
-      causal_lineage_refs: lineage, observation_ref, observed_at, effective_at: observed_at, qualification_ref: binding.admission_ref,
+      version: 1, subject, scope_ref: scope.scope_id, evidence_refs: [observation_ref], provenance_refs: rowProvenance,
+      causal_lineage_refs: lineage, observation_ref, observed_at, effective_at: effective_from, qualification_ref: binding.admission_ref,
     });
     const subject_binding = await createGovernedSubjectBindingV1({
       version: 1, outcome: "SAME_SUBJECT", members: [
         { representation_identity_ref: r.representation_id, local_subject_ref: row.source_asset_id },
-      ], canonical_subject: subject, binding_evidence_refs: [role.role_id], provenance_refs, causal_lineage_refs: lineage,
+      ], canonical_subject: subject, binding_evidence_refs: [role.role_id], provenance_refs: rowProvenance, causal_lineage_refs: lineage,
     });
     const observation: GovernedRepresentationObservationInputV1 = freeze({
       version: 1, observation_ref, source: { kind: "PERSISTENT_REPRESENTATION", representation: r,
         original_source_identity_ref: r.source_identity_ref },
-      local_subject_ref: row.source_asset_id, subject_binding, observed_at, effective_from: observed_at,
+      local_subject_ref: row.source_asset_id, subject_binding, observed_at, effective_from, effective_until,
       dimension_ref: binding.dimension_ref, operational_state_ref: binding.operational_state_ref, evidence_role: "CURRENT_FACT",
       claim: { kind: "STATE", value_ref: row.payload.state_ref }, location_refs: [], qualification_refs: [role.qualification_ref],
-      provenance_refs, causal_lineage_refs: refs([...lineage, role.role_id], "PERSISTENT_STATE_LINEAGE_REQUIRED"),
+      provenance_refs: rowProvenance, causal_lineage_refs: refs([...lineage, role.role_id], "PERSISTENT_STATE_LINEAGE_REQUIRED"),
     });
-    admittedStateObservations.set(observation, binding);
     observations.push(observation);
   }
+  await acquisition.revalidate();
+  for (const observation of observations) admittedStateObservations.set(observation, binding);
   return Object.freeze(observations);
 }

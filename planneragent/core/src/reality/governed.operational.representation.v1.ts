@@ -1,6 +1,7 @@
+import type { OperationalEdgeSnapshotV2 } from "../connectors/generic.operational-edge.adapter";
 import { createOperationalDomainEvidenceProfileV1, resolveOperationalEvidenceRoleV1, type OperationalDomainEvidenceProfileV1, type OperationalSubjectRefV1 } from "../cognition/canonical.operational.roles.v1";
 import type { OperationalSignalScopeBindingV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
-import { verifyOperationalSignalEvaluationScopeV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
+import { bindOperationalSignalsToScopeV1, verifyOperationalSignalEvaluationScopeV1 } from "../cockpit/operational.signal.evaluation.scope.v1";
 
 export type OperationalRepresentationRelationshipKindV1="DERIVED_FROM"|"DEPENDS_ON"|"SHARED_ORIGIN"|"INDEPENDENT";
 export type AdHocOperationalEvidenceKindV1="XLSX"|"CSV"|"EMAIL"|"CHAT"|"DOCUMENT"|"USER_STATEMENT"|"OTHER";
@@ -131,6 +132,96 @@ export type PersistentRepresentationScopeV2 = PersistentRepresentationGrantV2 & 
   version: 2;
   binding_ref: string;
 }>;
+export type PersistentReadQueryV2 = Omit<PersistentScopeLookupV2, "evaluated_at">;
+export type PersistentReadAdmissionV2 = Readonly<{
+  grant: Omit<PersistentRepresentationGrantV2, "evaluated_at">;
+  snapshot: OperationalEdgeSnapshotV2;
+  authority_proof_ref: string;
+  historical_only: boolean;
+  normalization_ref?: string;
+  revalidate(): Promise<boolean>;
+  decode?(bytes: Uint8Array): Promise<unknown>;
+}>;
+export type PersistentReadResolverV2 = (query: PersistentReadQueryV2) => Promise<PersistentReadAdmissionV2 | null>;
+
+const readAdmissions = new WeakSet<PersistentReadAdmissionV2>();
+const finalizedReads = new WeakMap<PersistentRepresentationScopeV2, PersistentReadAdmissionV2>();
+const serverEvaluations = new WeakSet<OperationalSignalScopeBindingV1>();
+
+export async function samplePersistentEvaluationV2(
+  input: Omit<Parameters<typeof bindOperationalSignalsToScopeV1>[0], "evaluated_at">,
+  now: () => number,
+) {
+  const evaluated_at = new Date(now()).toISOString();
+  const evaluation = await bindOperationalSignalsToScopeV1({ ...input, evaluated_at });
+  serverEvaluations.add(evaluation);
+  return evaluation;
+}
+
+
+export async function resolvePersistentReadAdmissionV2(
+  representation: GovernedOperationalRepresentationV2, tenant_id: string,
+  evaluation: Pick<OperationalSignalScopeBindingV1, "scope" | "evidence_as_of">,
+  execution: Readonly<{ acquisition_context_ref: string; workload_id: string }>,
+  resolve?: PersistentReadResolverV2,
+): Promise<PersistentReadAdmissionV2> {
+  const { scope, evidence_as_of } = evaluation;
+  if (scope.scope_type !== "REQUEST_DATASET") throw new Error("IORS_PERSISTENT_SCOPE_TYPE_UNSUPPORTED");
+  requireInstant(evidence_as_of);
+  await verifyOperationalSignalEvaluationScopeV1(scope, { request_id: scope.request_id, company_id: representation.company_id });
+  const query = freeze({
+    representation_id: representation.representation_id, tenant_id, company_id: scope.company_id,
+    domain_ref: `domain:${scope.domain}`, request_id: scope.request_id, scope_id: scope.scope_id,
+    scope_digest: scope.scope_digest, source_snapshot_ref: scope.source_snapshot_ref, evidence_as_of, ...execution,
+  });
+  const candidate = await resolve?.(query);
+  if (!candidate) throw new Error("IORS_PERSISTENT_SCOPE_REQUIRED");
+  const grant = structuredClone(candidate.grant);
+  const snapshot = structuredClone(candidate.snapshot);
+  await verifyPersistentGrant(grant, representation, query);
+  if (candidate.historical_only !== false) throw new Error("IORS_PERSISTENT_SCOPE_HISTORICAL");
+  if (typeof candidate.revalidate !== "function" ||
+      (candidate.decode ? typeof candidate.decode !== "function" || !candidate.normalization_ref?.trim() :
+        candidate.normalization_ref !== undefined)) throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
+  if (grant.admission_ref !== scope.evidence_selection_ref || snapshot.source_snapshot_ref !== scope.source_snapshot_ref ||
+      !/^[a-f0-9]{64}$/u.test(snapshot.expected_sha256) || !snapshot.revision_ref?.trim() ||
+      !candidate.authority_proof_ref?.trim()) throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
+  const admission = freeze({
+    grant, snapshot, authority_proof_ref: candidate.authority_proof_ref,
+    historical_only: candidate.historical_only, normalization_ref: candidate.normalization_ref,
+    revalidate: candidate.revalidate, decode: candidate.decode,
+  });
+  readAdmissions.add(admission);
+  return admission;
+}
+
+export async function finalizePersistentReadAdmissionV2(
+  admission: PersistentReadAdmissionV2, evaluation: OperationalSignalScopeBindingV1,
+) {
+  assertPersistentReadAdmittedV2(admission);
+  if (!serverEvaluations.has(evaluation)) throw new Error("IORS_PERSISTENT_SCOPE_TIME_UNATTESTED");
+  const { grant } = admission;
+  const binding = await resolvePersistentRepresentationScopeV2(grant.representation, grant.representation.tenant_id,
+    evaluation, { acquisition_context_ref: grant.acquisition_context_ref, workload_id: grant.workload_id },
+    async () => ({ ...grant, evaluated_at: evaluation.evaluated_at }));
+  finalizedReads.set(binding, admission);
+  return binding;
+}
+
+export function assertPersistentReadAdmittedV2(admission: PersistentReadAdmissionV2) {
+  if (!readAdmissions.has(admission)) throw new Error("IORS_PERSISTENT_SCOPE_UNADMITTED");
+}
+
+export function readFinalizedPersistentReadV2(binding: PersistentRepresentationScopeV2) {
+  return finalizedReads.get(binding);
+}
+
+function requireInstant(value: string) {
+  if (!Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) {
+    throw new Error("IORS_PERSISTENT_SCOPE_TIME_INVALID");
+  }
+}
+
 const issuedPersistentScopes = new WeakSet<PersistentRepresentationScopeV2>();
 
 export async function resolvePersistentRepresentationScopeV2(
@@ -157,20 +248,8 @@ export async function resolvePersistentRepresentationScopeV2(
   const admission = await resolve?.(query);
   if (!admission) throw new Error("IORS_PERSISTENT_SCOPE_REQUIRED");
   const trusted = structuredClone(admission);
-  const canonicalRepresentation = await createGovernedOperationalRepresentationV2(trusted.representation);
-  const profile = await createOperationalDomainEvidenceProfileV1(trusted.profile);
-  const mapping = resolveOperationalEvidenceRoleV1(profile, trusted.evidence_kind);
-  if (canonical(representation) !== canonical(canonicalRepresentation) || canonical(trusted.representation) !== canonical(canonicalRepresentation) ||
-      canonicalRepresentation.tenant_id !== query.tenant_id || canonicalRepresentation.company_id !== query.company_id ||
-      canonicalRepresentation.domain_ref !== query.domain_ref || trusted.request_id !== query.request_id ||
-      trusted.scope_id !== query.scope_id || trusted.scope_digest !== query.scope_digest ||
-      trusted.source_snapshot_ref !== query.source_snapshot_ref || trusted.evidence_as_of !== evidence_as_of ||
-      trusted.evaluated_at !== evaluated_at || trusted.acquisition_context_ref !== execution.acquisition_context_ref ||
-      trusted.workload_id !== execution.workload_id || trusted.capability_id !== "read_edge_observations" ||
-      profile.domain_ref !== query.domain_ref || profile.profile_digest !== canonicalRepresentation.profile_digest ||
-      !profile.supported_subject_kinds.includes(trusted.subject_kind) || mapping.role !== "OBSERVATION" || mapping.modality !== "SNAPSHOT") {
-    throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
-  }
+  if (trusted.evaluated_at !== evaluated_at) throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
+  const { canonicalRepresentation, profile } = await verifyPersistentGrant(trusted, representation, query);
   const binding = freeze({
     ...trusted, representation: canonicalRepresentation, profile, version: 2 as const,
     admission_ref: required(trusted.admission_ref, "IORS_PERSISTENT_SCOPE_ADMISSION_REQUIRED"),
@@ -181,6 +260,26 @@ export async function resolvePersistentRepresentationScopeV2(
   });
   issuedPersistentScopes.add(binding);
   return binding;
+}
+
+async function verifyPersistentGrant(
+  trusted: PersistentReadAdmissionV2["grant"], representation: GovernedOperationalRepresentationV2, query: PersistentReadQueryV2,
+) {
+  const canonicalRepresentation = await createGovernedOperationalRepresentationV2(trusted.representation);
+  const profile = await createOperationalDomainEvidenceProfileV1(trusted.profile);
+  const mapping = resolveOperationalEvidenceRoleV1(profile, trusted.evidence_kind);
+  if (canonical(representation) !== canonical(canonicalRepresentation) || canonical(trusted.representation) !== canonical(canonicalRepresentation) ||
+      canonicalRepresentation.tenant_id !== query.tenant_id || canonicalRepresentation.company_id !== query.company_id ||
+      canonicalRepresentation.domain_ref !== query.domain_ref || trusted.request_id !== query.request_id ||
+      trusted.scope_id !== query.scope_id || trusted.scope_digest !== query.scope_digest ||
+      trusted.source_snapshot_ref !== query.source_snapshot_ref || trusted.evidence_as_of !== query.evidence_as_of ||
+      trusted.acquisition_context_ref !== query.acquisition_context_ref ||
+      trusted.workload_id !== query.workload_id || trusted.capability_id !== "read_edge_observations" ||
+      profile.domain_ref !== query.domain_ref || profile.profile_digest !== canonicalRepresentation.profile_digest ||
+      !profile.supported_subject_kinds.includes(trusted.subject_kind) || mapping.role !== "OBSERVATION" || mapping.modality !== "SNAPSHOT") {
+    throw new Error("IORS_PERSISTENT_SCOPE_MISMATCH");
+  }
+  return { canonicalRepresentation, profile };
 }
 
 export function assertPersistentRepresentationScopeV2(

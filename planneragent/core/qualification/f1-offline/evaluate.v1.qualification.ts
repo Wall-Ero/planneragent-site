@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { unzipSync, zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -15,10 +17,20 @@ import { identifier } from "../../src/operational-identity/contracts/identifiers
 import type { ServerSessionV1 } from "../../src/operational-identity/contracts/track-a.v1";
 import type { CompanySelectionRecord } from "../../src/operational-identity/participation/participation.persistence.d1";
 import type { ParticipationRuntimeDependencies } from "../../src/operational-identity/participation/participation.runtime.v1";
-import type { CanonicalDocumentaryEvidenceRetentionV1 } from "../../src/reality/canonical.documentary.evidence.retention.v1";
+import {
+  createCanonicalDocumentaryEvidenceRetentionV1, type CanonicalDocumentaryEvidenceRetentionV1,
+} from "../../src/reality/canonical.documentary.evidence.retention.v1";
+import { readSnapshotV1 } from "./snapshot.v1";
 import {
   evaluateF1OfflineV1, OFFLINE_READ_SCOPE_V1, type OfflineAdmissionV1, type OfflineRequestV1,
 } from "./evaluate.v1";
+
+import {
+  createHistoricalProcessFiles, createSyntheticHistoricalZip, runHistoricalProcess,
+  historicalDigest, historicalEvaluationContext, historicalProcessIdentity,
+  historicalProfile, originalHistoricalIdentity, originalHistoricalSource, preflightOriginalHistoricalSource,
+  readHistoricalSource, retrieveHistoricalProcessResult, type HistoricalSource,
+} from "./historical.retention.process.fixture.v1";
 
 const principal = identifier("PrincipalId", "synthetic:f1:founder");
 const member = identifier("PrincipalId", "synthetic:f1:registered");
@@ -29,6 +41,7 @@ const sessionId = identifier("SessionId", "synthetic:f1:session");
 const actor = identifier("OagActorId", "synthetic:f1:actor");
 const requestId = identifier("CorrelationId", "synthetic:f1:request");
 const at = "2026-11-27T15:00:00.000Z";
+const retrievalAt = "2026-11-27T15:00:01.000Z";
 const since = "2026-11-27T14:00:00.000Z";
 const request: OfflineRequestV1 = {
   request_id: requestId, company_id: company, tenant_id: tenant, scope: "DEV-02", question: "HISTORICAL_STATUS",
@@ -43,7 +56,13 @@ function requiredEnv(name: string): string {
   return value;
 }
 
-function authorityStore() {
+type AuthorityFixtureOptions = Readonly<{
+  proofs?: readonly CanonicalEffectiveOperationalAuthorityProofV1[];
+  revoked?: boolean;
+  persist?: EffectiveAuthorityProofStoreV1["persist"];
+}>;
+
+function authorityStore(options: AuthorityFixtureOptions = {}) {
   const proofRows = new Map<string, CanonicalEffectiveOperationalAuthorityProofV1>();
   const policy = organizationalAuthorityPolicyV2(since, requestId);
   const v1 = "OAG_AUTHORITY_POLICY_V1" as const;
@@ -100,20 +119,27 @@ function authorityStore() {
     async loadCurrentState() {
       return {
         policy, graph, principal_state: "ACTIVE", membership_state: "ACTIVE",
-        binding_current: true, candidates: [candidate],
+        binding_current: true, candidates: options.revoked ? [] : [candidate],
       };
     },
     async persist(proof) {
+      if (options.persist) return options.persist(proof);
       proofRows.set(proof.authority_proof_id, proof);
       return "CREATED";
     },
-    async find() { return [...proofRows.values()]; },
+    async find() { return options.proofs ? [...options.proofs] : [...proofRows.values()]; },
     audit: vi.fn(async () => {}),
   };
   return store;
 }
 
-async function fixture(sessionOverrides: Partial<ServerSessionV1> = {}) {
+type HistoricalFixtureOptions = Readonly<{
+  source: HistoricalSource;
+  authority: AuthorityFixtureOptions;
+  clock?: string;
+}>;
+
+async function fixture(sessionOverrides: Partial<ServerSessionV1> = {}, historical?: HistoricalFixtureOptions) {
   const session: ServerSessionV1 = {
     version: 1, session_id: sessionId, principal_id: principal, issued_at: since,
     expires_at: "2026-11-27T16:00:00.000Z", lifecycle_state: "ACTIVE",
@@ -123,7 +149,7 @@ async function fixture(sessionOverrides: Partial<ServerSessionV1> = {}) {
   let sequence = 0;
   const selections = new Map<string, CompanySelectionRecord>();
   const identity: ParticipationRuntimeDependencies = {
-    now: () => at,
+    now: () => historical?.clock ?? at,
     sessions: {
       async find(id) { return id === sessionId ? session : null; },
       create: vi.fn(), rotate: vi.fn(), logout: vi.fn(), revoke: vi.fn(), expire: vi.fn(),
@@ -157,8 +183,8 @@ async function fixture(sessionOverrides: Partial<ServerSessionV1> = {}) {
       participationAuditEventId: () => `synthetic:f1:audit:${++sequence}`,
     },
   };
-  const authority = authorityStore();
-  await new EffectiveOperationalAuthorityProofRuntimeV1(authority).issueEffectiveOperationalAuthorityProofV1({
+  const authority = authorityStore(historical?.authority);
+  if (historical?.authority.proofs === undefined) await new EffectiveOperationalAuthorityProofRuntimeV1(authority).issueEffectiveOperationalAuthorityProofV1({
     version: 1, oag_actor_id: actor, principal_id: principal, tenant_id: tenant, company_id: company,
     requested_domain: OFFLINE_READ_SCOPE_V1.domain, requested_scope: OFFLINE_READ_SCOPE_V1,
     as_of: new Date(Date.parse(at) - 1000).toISOString(), correlation_id: requestId, causal_references: [],
@@ -166,9 +192,10 @@ async function fixture(sessionOverrides: Partial<ServerSessionV1> = {}) {
   const admission: OfflineAdmissionV1 = {
     mode: "SYNTHETIC_OFFLINE_ONLY", reference: "synthetic:f1:documentary-admission",
     tenant_id: tenant, company_id: company, scope: "DEV-02",
-    zip_sha256: requiredEnv("F1_OFFLINE_ZIP_SHA256"), capture_sha256: requiredEnv("F1_OFFLINE_CAPTURE_SHA256"),
+    zip_sha256: historical?.source.zip_sha256 ?? requiredEnv("F1_OFFLINE_ZIP_SHA256"),
+    capture_sha256: historical?.source.capture_sha256 ?? requiredEnv("F1_OFFLINE_CAPTURE_SHA256"),
   };
-  const readZip = () => readFile(requiredEnv("F1_OFFLINE_ZIP"));
+  const readZip = () => historical ? readHistoricalSource(historical.source) : readFile(requiredEnv("F1_OFFLINE_ZIP"));
   const retained = new Map<string, CanonicalDocumentaryEvidenceRetentionV1>();
   const dependencies = {
     identity, authority,
@@ -209,27 +236,36 @@ function containFailure<Args extends unknown[]>(check: (...args: Args) => Promis
   };
 }
 
-describe("F1 offline DEV-02", () => {
+function expectOriginalHistoricalRows(observations: readonly Readonly<{
+  id: string; status: string; reference: string; documentary_ref: string; acceptance_criterion?: string;
+}>[]) {
+  const rows = observations.map(({ id, status, reference }) => ({ id, status, reference }));
+  expect(rows).toEqual([
+    { id: "DEV-02", status: "PRONTO", reference: "01_Filoni!A3:L3" },
+    { id: "ACT-002", status: "BLOCKED", reference: "02_Next_Actions!A3:I3" },
+    { id: "ACT-013", status: "READY", reference: "02_Next_Actions!A14:I14" },
+    { id: "ACT-021", status: "DONE", reference: "02_Next_Actions!A22:I22" },
+  ]);
+  const design = observations.find(task => task.id === "ACT-021")?.acceptance_criterion;
+  expect(design).toMatch(/Functional design documented.*build unstarted/u);
+  for (const row of observations) expect(row.documentary_ref).toContain(row.reference);
+}
+
+const processPhase = process.env.F1_RETENTION_PHASE;
+const profile = historicalProfile(process.env.F1_RETENTION_PROFILE);
+
+describe.skipIf(profile === "original")("F1 offline DEV-02", () => {
   it("answers from the admitted historical snapshot after OIR, OAG and retention verification", containFailure(async () => {
     const context = await fixture();
     const reply = await context.run();
     expect(reply).toMatchObject({
       ...inert, outcome: "HISTORICAL_OBSERVATION", status_basis: "REGISTRY_REPORTED",
       source_observation_time: "UNKNOWN", provider_atomic_revision: "UNKNOWN", cross_source_atomicity: "UNKNOWN",
-      registry_acquired_at: "2026-11-27T14:34:21.919Z",
+      registry_acquired_at: originalHistoricalIdentity.acquired_at,
     });
     if (reply.outcome !== "HISTORICAL_OBSERVATION") throw new Error("Historical observation required");
     const { stream, tasks } = reply;
-    const rows = [stream, ...tasks].map(({ id, status, reference }) => ({ id, status, reference }));
-    expect(rows).toEqual([
-      { id: "DEV-02", status: "PRONTO", reference: "01_Filoni!A3:L3" },
-      { id: "ACT-002", status: "BLOCKED", reference: "02_Next_Actions!A3:I3" },
-      { id: "ACT-013", status: "READY", reference: "02_Next_Actions!A14:I14" },
-      { id: "ACT-021", status: "DONE", reference: "02_Next_Actions!A22:I22" },
-    ]);
-    const design = tasks.find(task => task.id === "ACT-021")?.acceptance_criterion;
-    expect(design).toMatch(/Functional design documented.*build unstarted/u);
-    for (const row of [stream, ...tasks]) expect(row.documentary_ref).toContain(row.reference);
+    expectOriginalHistoricalRows([stream, ...tasks]);
     expect(context.dependencies.readSource).toHaveBeenCalledOnce();
     expect(context.dependencies.retention.save).toHaveBeenCalledOnce();
     expect(context.dependencies.retention.find).toHaveBeenCalledWith(reply.retention_ref);
@@ -364,3 +400,287 @@ describe("F1 offline DEV-02", () => {
     expect(context.dependencies.readSource).not.toHaveBeenCalled();
   }));
 });
+
+function processInputs() {
+  const path = requiredEnv("F1_RETENTION_SOURCE");
+  const source: HistoricalSource = historicalProfile(requiredEnv("F1_RETENTION_PROFILE")) === "original"
+    ? originalHistoricalSource(path)
+    : {
+      profile: "synthetic", path,
+      zip_sha256: requiredEnv("F1_RETENTION_ZIP_SHA256"),
+      capture_sha256: requiredEnv("F1_RETENTION_CAPTURE_SHA256"),
+    };
+  return { files: createHistoricalProcessFiles(requiredEnv("F1_RETENTION_DIRECTORY")), source };
+}
+
+if (processPhase === "A") {
+  it("retention subprocess A persists admitted evidence and proof", containFailure(async () => {
+    const { files, source } = processInputs();
+    const proofWriter: EffectiveAuthorityProofStoreV1["persist"] = async proof => {
+      expect(proof.authority_basis).toBe("DIRECT");
+      await files.writeProof(proof);
+      return "CREATED";
+    };
+    const acquired = await fixture({}, { source, authority: { persist: proofWriter } });
+    // Resolve the very same proof that was issued and persisted by this test fixture.
+    acquired.dependencies.authority.find = async () => [await files.readProof()];
+    let saved: CanonicalDocumentaryEvidenceRetentionV1 | undefined;
+    acquired.dependencies.retention.save.mockImplementation(async value => {
+      await files.writeRetention(value);
+      saved = value;
+      return value.retention_id;
+    });
+    acquired.dependencies.retention.find.mockImplementation(async () => files.readRetention());
+
+    const outcome = await acquired.run();
+    expect(outcome.outcome).toBe("HISTORICAL_OBSERVATION");
+    if (outcome.outcome !== "HISTORICAL_OBSERVATION" || !saved) throw new Error("HISTORICAL_RESULT_REQUIRED");
+    expect(outcome.retention_ref).toBe(saved.retention_id);
+    expect(acquired.dependencies.readSource).toHaveBeenCalledOnce();
+    const snapshot = readSnapshotV1(await acquired.readZip(), acquired.admission, request.scope);
+    const context = await historicalEvaluationContext(request, acquired.admission, snapshot, at);
+    expect(saved.evaluation_cutoff).toBe(context.evaluation_scope.evidence_as_of);
+    await files.writeAnchor({ retention_id: outcome.retention_ref, retention_digest: saved.retention_digest, context });
+    await files.writeProcess("A", await historicalProcessIdentity());
+  }));
+}
+
+if (processPhase === "B") {
+  async function retrieval(options: {
+    authority?: "absent" | "revoked" | "expired";
+    request?: Partial<OfflineRequestV1>;
+  } = {}) {
+    const { files, source } = processInputs();
+    const proof = await files.readProof();
+    expect(proof.authority_basis).toBe("DIRECT");
+    const clock = options.authority === "expired" ? proof.expires_at : retrievalAt;
+    const noProofWrites = vi.fn(async (): Promise<never> => { throw new Error("PROOF_ISSUANCE_PROHIBITED"); });
+    const authorized = await fixture({ expires_at: "2026-11-29T16:00:00.000Z" }, {
+      source, clock, authority: {
+        proofs: options.authority === "absent" ? [] : [proof],
+        revoked: options.authority === "revoked",
+        persist: noProofWrites,
+      },
+    });
+    const query = { ...request, ...options.request };
+    const findProof = vi.spyOn(authorized.dependencies.authority, "find");
+    const input: Parameters<typeof retrieveHistoricalProcessResult>[0] = {
+      request: query, admission: authorized.admission, evaluatedAt: at,
+      async authorize() {
+        // The existing evaluator's HISTORICAL_ONLY branch is reached only after OIR/OAG
+        // verification and exits before admission, source and retention callbacks.
+        const result = await authorized.run({ ...query, question: "CURRENT_STATUS" });
+        return result.outcome === "ABSTAINED" && result.reason === "HISTORICAL_ONLY" ? "HISTORICAL_ONLY" : "DENIED";
+      },
+      readAnchor: vi.fn(() => files.readAnchor(requiredEnv("F1_RETENTION_ANCHOR_SHA256"))),
+      readRetention: vi.fn(files.readRetention),
+      readSource: vi.fn(authorized.readZip),
+    };
+    return {
+      input, findProof, proof, run: () => retrieveHistoricalProcessResult(input),
+      expectReadOnly() {
+        expect(noProofWrites).not.toHaveBeenCalled();
+        expect(authorized.dependencies.findAdmission).not.toHaveBeenCalled();
+        expect(authorized.dependencies.readSource).not.toHaveBeenCalled();
+        expect(authorized.dependencies.retention.save).not.toHaveBeenCalled();
+        expect(authorized.dependencies.retention.find).not.toHaveBeenCalled();
+      },
+    };
+  }
+
+  it("retention subprocess B independently retrieves the historical result", containFailure(async () => {
+    const context = await retrieval();
+    const result = await context.run();
+    expect(result).toMatchObject({
+      ...inert, outcome: "HISTORICAL_OBSERVATION", status_basis: "REGISTRY_REPORTED",
+      source_observation_time: "UNKNOWN", evaluated_at: at,
+    });
+    if (result.outcome !== "HISTORICAL_OBSERVATION") throw new Error("HISTORICAL_RESULT_REQUIRED");
+    const { files } = processInputs();
+    const anchor = await files.readAnchor(requiredEnv("F1_RETENTION_ANCHOR_SHA256"));
+    expect(result.retention_id).toBe(anchor.retention_id);
+    expect(result.evaluation_cutoff).toBe(anchor.context.evaluation_scope.evidence_as_of);
+    expect(result.evaluated_at).toBe(anchor.context.evaluation_scope.evaluated_at);
+    expect(Date.parse(retrievalAt)).toBeGreaterThan(Date.parse(at));
+    expect(Date.parse(retrievalAt)).toBeLessThan(Date.parse(context.proof.expires_at));
+    expect(context.findProof).toHaveBeenCalledWith(expect.objectContaining({ as_of: retrievalAt }));
+    if (profile === "original") {
+      expect(result.registry_acquired_at).toBe(originalHistoricalIdentity.acquired_at);
+      expectOriginalHistoricalRows(result.rows);
+    } else {
+      expect(result).toMatchObject({
+        ...inert, outcome: "HISTORICAL_OBSERVATION", status_basis: "REGISTRY_REPORTED", source_observation_time: "UNKNOWN",
+        registry_acquired_at: "2026-11-27T14:20:00.000Z", registry_modified_at: "2026-11-27T14:10:00.000Z",
+        evaluation_cutoff: "2026-11-27T14:25:00.000Z", evaluated_at: at,
+        rows: [
+          { id: "DEV-02", status: "SYNTHETIC_REPORTED", reference: "01_Filoni!A3:L3", documentary_ref: expect.stringMatching(/\/01_Filoni!A3:L3$/u) },
+          { id: "SYNTHETIC-TASK", status: "SYNTHETIC_PENDING", acceptance_criterion: "Synthetic criterion",
+            reference: "02_Next_Actions!A3:I3", documentary_ref: expect.stringMatching(/\/02_Next_Actions!A3:I3$/u) },
+        ],
+      });
+    }
+    expect(context.findProof).toHaveBeenCalledOnce();
+    expect(context.input.readRetention).toHaveBeenCalledOnce();
+    expect(context.input.readSource).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result)).not.toContain("CURRENT_FACT");
+    context.expectReadOnly();
+    await processInputs().files.writeProcess("B", await historicalProcessIdentity());
+  }));
+
+  if (profile === "synthetic") {
+    it.each(["absent", "revoked", "expired"] as const)(
+      "retention subprocess B denies %s proof before document I/O", containFailure(async authority => {
+        const context = await retrieval({ authority });
+        await expect(context.run()).resolves.toEqual({ outcome: "DENIED" });
+        expect(context.findProof).toHaveBeenCalledOnce();
+        for (const read of [context.input.readAnchor, context.input.readRetention, context.input.readSource]) {
+          expect(read).not.toHaveBeenCalled();
+        }
+        context.expectReadOnly();
+      }),
+    );
+
+    it.each([
+      { tenant_id: identifier("TenantId", "synthetic:f1:other-tenant") },
+      { company_id: identifier("CompanyId", "synthetic:f1:other-company") },
+      { request_id: identifier("CorrelationId", "synthetic:f1:other-request") },
+      { scope: "OTHER-SCOPE" },
+    ] satisfies Partial<OfflineRequestV1>[])(
+      "retention subprocess B denies incompatible context %j", containFailure(async request => {
+        const context = await retrieval({ request });
+        await expect(context.run()).resolves.toEqual({ outcome: "DENIED" });
+        expect(context.input.readRetention).not.toHaveBeenCalled();
+        expect(context.input.readSource).not.toHaveBeenCalled();
+        context.expectReadOnly();
+      }),
+    );
+
+    it("retention subprocess B abstains on the present without documentary access", containFailure(async () => {
+      const context = await retrieval({ request: { question: "CURRENT_STATUS" } });
+      await expect(context.run()).resolves.toEqual({
+        outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
+      });
+      for (const read of [context.input.readAnchor, context.input.readRetention, context.input.readSource]) {
+        expect(read).not.toHaveBeenCalled();
+      }
+      context.expectReadOnly();
+    }));
+
+    it("retention subprocess B refuses modified retention and substituted digests", containFailure(async () => {
+      const { input } = await retrieval();
+      await expect(retrieveHistoricalProcessResult({
+        ...input, async readRetention() {
+          const retained = await input.readRetention();
+          return { ...retained, entries: retained.entries.slice(1) };
+        },
+      })).rejects.toThrow("DOCUMENTARY_RETENTION_INTEGRITY_INVALID");
+      await expect(retrieveHistoricalProcessResult({
+        ...input, async readRetention() { return { ...await input.readRetention(), retention_digest: "0".repeat(64) }; },
+      })).rejects.toThrow("HISTORICAL_RETENTION_DIGEST_CHANGED");
+      await expect(retrieveHistoricalProcessResult({
+        ...input, async readSource() {
+          const bytes = Uint8Array.from(await input.readSource());
+          bytes[0] = bytes[0]! ^ 1;
+          return bytes;
+        },
+      })).rejects.toThrow("SNAPSHOT_DIGEST_MISMATCH");
+    }));
+
+    it("retention subprocess B refuses a replacement anchor or a self-consistent replacement artifact", containFailure(async () => {
+      const { input } = await retrieval();
+      const { files } = processInputs();
+      await expect(retrieveHistoricalProcessResult({ ...input, readAnchor: () => files.readAnchor("0".repeat(64)) }))
+        .rejects.toThrow("HISTORICAL_ANCHOR_CHANGED");
+      await expect(retrieveHistoricalProcessResult({
+        ...input, async readRetention() {
+          const anchor = await input.readAnchor();
+          const retained = await input.readRetention();
+          const replacement = await createCanonicalDocumentaryEvidenceRetentionV1({
+            ...anchor.context, selected_entries: retained.entries.slice(1),
+          });
+          expect(replacement.retention_id).not.toBe(anchor.retention_id);
+          return replacement;
+        },
+      })).rejects.toThrow("HISTORICAL_RETENTION_DIGEST_CHANGED");
+      await expect(retrieveHistoricalProcessResult({
+        ...input, async readAnchor() {
+          return { ...await input.readAnchor(), retention_id: `canonical-documentary-evidence-retention:sha256:${"0".repeat(64)}` };
+        },
+      })).rejects.toThrow("DOCUMENTARY_RETENTION_INTEGRITY_INVALID");
+    }));
+  }
+}
+
+if (!processPhase) {
+  it(`${profile} cross-process retention qualification`, { timeout: 45_000 }, containFailure(async () => {
+    const directory = await mkdtemp(join(tmpdir(), "f1-retention-private-"));
+    try {
+      const info = await stat(directory);
+      expect(info.mode & 0o777).toBe(0o700);
+      expect(info.uid).toBe(process.getuid?.());
+      const parent = await historicalProcessIdentity();
+      const source = profile === "original"
+        ? await preflightOriginalHistoricalSource(process.env.F1_OFFLINE_ZIP)
+        : await createSyntheticHistoricalZip(directory);
+      const files = createHistoricalProcessFiles(directory);
+      const testsA = runHistoricalProcess("A", directory, source);
+      expect(testsA).toBe(1);
+      const a = await files.readProcess("A");
+      expect(() => process.kill(a.pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      const anchorDigest = historicalDigest(await readFile(join(directory, "anchor.json")));
+      const testsB = runHistoricalProcess("B", directory, source, anchorDigest);
+      expect(testsB).toBe(profile === "original" ? 1 : 11);
+      const b = await files.readProcess("B");
+      expect(() => process.kill(b.pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      expect(new Set([parent.pid, a.pid, b.pid]).size).toBe(3);
+      for (const child of [a, b]) {
+        expect(child.seccomp).toBe(2);
+        expect(child.filters).toBeGreaterThanOrEqual(parent.filters);
+      }
+      process.stdout.write(`F1 ${profile} process evidence: parent=${parent.pid} A=${a.pid} exit=0 tests=${testsA} ESRCH-before-B B=${b.pid} exit=0 tests=${testsB} ESRCH; A evaluated_at=${at} B authority as_of=${retrievalAt}; IPv4/IPv6 EPERM in all processes; seccomp filters=${parent.filters}/${a.filters}/${b.filters}\n`);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }));
+}
+
+if (!processPhase && profile === "synthetic") {
+  describe("historical profile readiness", () => {
+    it("selects the synthetic default, recognizes original explicitly and rejects an unknown profile", () => {
+      expect(historicalProfile()).toBe("synthetic");
+      expect(historicalProfile("synthetic")).toBe("synthetic");
+      expect(historicalProfile("original")).toBe("original");
+      expect(() => historicalProfile("")).toThrow("HISTORICAL_PROFILE_UNSUPPORTED");
+      expect(() => historicalProfile("auto")).toThrow("HISTORICAL_PROFILE_UNSUPPORTED");
+    });
+
+    it("rejects absent and relative original inputs without fallback", async () => {
+      for (const path of [undefined, "", "source.zip"]) {
+        await expect(preflightOriginalHistoricalSource(path)).rejects.toThrow("HISTORICAL_ORIGINAL_INPUT_REQUIRED");
+      }
+    });
+
+    it("pins the original identities and refuses a private synthetic ZIP in original mode", async () => {
+      const directory = await mkdtemp(join(tmpdir(), "f1-retention-readiness-"));
+      try {
+        const synthetic = await createSyntheticHistoricalZip(directory);
+        const selected = originalHistoricalSource(synthetic.path);
+        expect(selected).toMatchObject({ profile: "original", path: synthetic.path });
+        expect(selected.zip_sha256).not.toBe(synthetic.zip_sha256);
+        expect(selected.capture_sha256).not.toBe(synthetic.capture_sha256);
+        await expect(preflightOriginalHistoricalSource(join(directory, "missing.zip")))
+          .rejects.toThrow("HISTORICAL_ORIGINAL_INPUT_UNAVAILABLE_OR_NOT_PRIVATE");
+        await expect(preflightOriginalHistoricalSource(synthetic.path)).rejects.toThrow("SNAPSHOT_DIGEST_MISMATCH");
+        const alias = join(directory, "alias.zip");
+        await symlink(synthetic.path, alias);
+        await expect(preflightOriginalHistoricalSource(alias))
+          .rejects.toThrow("HISTORICAL_ORIGINAL_INPUT_UNAVAILABLE_OR_NOT_PRIVATE");
+        await chmod(synthetic.path, 0o640);
+        await expect(preflightOriginalHistoricalSource(synthetic.path))
+          .rejects.toThrow("HISTORICAL_ORIGINAL_INPUT_UNAVAILABLE_OR_NOT_PRIVATE");
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  });
+}

@@ -1,0 +1,3 @@
+﻿.waitlist-options{max-width:515px;margin-top:14px;font-size:12px;line-height:1.65;color:var(--soft)}
+.waitlist-options label{display:block}.waitlist-options input[type=checkbox]{width:15px;height:15px;padding:0;margin:0 6px 0 0;vertical-align:middle;accent-color:var(--gold)}
+#waitlist-security{margin-top:12px}#waitlist-status:empty{display:none}button:disabled{opacity:.6;cursor:wait}

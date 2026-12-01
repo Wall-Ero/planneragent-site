@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<title>PlannerAgent.ai | Coming Soon</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700&family=Sora:wght@500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#000000;--ink:#ecedf0;--soft:#a7aab2;--gold:#b88b48;--electric:#76b1d8;--line:rgba(200,208,226,.15)}
+*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;color:var(--ink);font-family:Inter,'Helvetica Neue',Arial,sans-serif;-webkit-font-smoothing:antialiased;background:#000000;min-height:100vh}
+a{color:#98bce0;text-decoration:none}a:hover{text-decoration:underline}
+.frame{max-width:1440px;margin:auto;min-height:100vh;padding:31px clamp(22px,5vw,92px) 19px;display:flex;flex-direction:column}
+.brand-intro{margin-bottom:22px}
+.wordmark{font-family:"Sora","Inter",Arial,sans-serif;font-size:clamp(42px,3.9vw,62px);line-height:1.24;letter-spacing:-.025em;font-weight:600;color:#d2aa70;background:linear-gradient(180deg,#f0d39f 0%,#d9ae70 51%,#ad7a39 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;margin:0 0 -.04em;white-space:nowrap;padding:0 .12em .12em 0;overflow:visible}
+.headline{font-family:"Sora","Inter",Arial,sans-serif;font-size:clamp(30px,3.2vw,46px);font-weight:600;line-height:1.25;letter-spacing:-.025em;margin:0 0 22px}.faq-link{margin:0;font-size:14px}.faq-link a{color:#d2aa70}
+.hero{display:grid;grid-template-columns:1fr minmax(300px,.96fr);align-items:center;gap:clamp(30px,4vw,60px);flex:1;padding:46px 0 48px}
+.copy{max-width:620px;position:relative;z-index:1}
+p{margin:0 0 19px;line-height:1.75;font-size:15px;color:#adafb5}
+.lead{color:#e3e3e5;font-size:16px}
+.source{font-size:13px;color:var(--electric)}
+.capabilities{margin-top:10px}
+.capabilities ul{list-style:none;padding:0;margin:0}
+.capabilities li{position:relative;padding-left:21px;font-size:14.5px;line-height:1.62;margin:0 0 13px;color:#b8bbc1}
+.capabilities li::before{content:"";position:absolute;left:1px;top:.68em;width:6px;height:6px;border-radius:50%;background:#d7a65a;box-shadow:0 0 8px rgba(214,167,85,.22)}
+.capabilities li:last-child{margin-bottom:0}
+.release{padding-top:25px;margin-top:26px;border-top:1px solid rgba(216,218,226,.15)}
+.release h2{font-size:22px;font-weight:570;letter-spacing:.008em;margin:0 0 10px}
+.release p{margin:0 0 22px}
+form{display:flex;max-width:515px;gap:8px}
+input{flex:1;min-width:0;border:1px solid #353940;background:#0b0d11;padding:17px 18px;border-radius:2px;color:#e7e7e7;font:inherit;font-size:14px;outline:none}
+input:focus{border-color:#b88b48}input::placeholder{color:#777f89}
+button{font:600 11px Inter,Arial,sans-serif;letter-spacing:.16em;background:#bca073;color:#08090a;border:1px solid #dfbb81;border-radius:2px;white-space:nowrap;padding:0 23px;cursor:pointer;min-height:51px;transition:background .15s}
+button:hover{background:#e0bf8a}
+.quiet{font-size:11px!important;line-height:1.65!important;color:#797d83;margin-top:15px}
+.visual{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:350px;isolation:isolate;gap:14px}
+.visual:before{content:none}
+.logo-img{width:100%;max-width:720px;height:auto;display:block;mix-blend-mode:normal}
+.page-tail{border-top:1px solid var(--line);margin-top:14px;padding-top:18px;display:flex;flex-direction:column;gap:8px;align-items:flex-start}.tail-caption{color:#83878d;letter-spacing:.23em;font-size:9px;text-transform:uppercase}.tail-link{font-size:13px}.bottom{border-top:1px solid var(--line);padding:17px 0 0;margin-top:18px;display:flex;justify-content:space-between;align-items:center;gap:18px;color:#6f737a;font-size:11px}
+.bottom a{color:#929aa4}
+.demo{color:#a79373;font-size:10px}
+@media(max-width:900px){.frame{padding-top:24px}.hero{display:flex;flex-direction:column;gap:14px;padding-top:28px;align-items:stretch}.copy{max-width:690px;margin:auto}.visual{order:-1;min-height:160px;margin:0 auto -10px;width:min(100%,530px)}.logo-img{width:94%}.brand-intro{margin-bottom:18px}.wordmark{font-size:clamp(36px,7vw,52px)}.page-tail{margin-top:6px}}
+@media(max-width:530px){.frame{padding:23px 22px 22px}.hero{padding-top:18px;padding-bottom:24px}.wordmark{font-size:clamp(26px,7.9vw,42px);letter-spacing:-.03em;line-height:1.25;padding-bottom:.16em}.brand-intro{margin-bottom:18px}.visual{min-height:110px;margin:0 auto -4px}.logo-img{width:72%;max-width:360px}p{font-size:14px;line-height:1.65}.tail-link{font-size:12px}.release{margin-top:19px;padding-top:20px}.capabilities li{font-size:14px;line-height:1.62;margin-bottom:11px;padding-left:19px}.capabilities li::before{width:5px;height:5px}.release h2{font-size:21px}form{flex-direction:column}button{min-height:50px}.quiet{margin-top:12px}.page-tail{padding-top:16px;gap:6px}.bottom{flex-direction:column;align-items:flex-start}}
+</style>
+<link rel="stylesheet" href="/waitlist.css">
+</head>
+<body>
+<div class="frame">
+<main class="hero">
+<section class="copy" aria-label="PlannerAgent overview">
+<div class="brand-intro"><h1 class="wordmark">PlannerAgent.ai</h1></div>
+<h2 class="headline">Hire a Planner.<br>Grow an Advantage.</h2>
+<p class="lead">A professional AI planner designed to work around the clock — monitoring operations, analyzing data, identifying opportunities, and coordinating actions within the authority you define.</p>
+<p class="faq-link"><a href="https://planneragent.ai/FAQ/" target="_blank" rel="noopener noreferrer">How PlannerAgent Works — FAQ</a></p>
+<section class="release"><h2>Coming Soon</h2><p>Be among the first to discover PlannerAgent.ai.</p>
+<form id="notify"><input required type="email" name="email" placeholder="your@email.com" aria-label="Email address" autocomplete="email"><button type="submit">NOTIFY ME</button></form>
+<div class="waitlist-options"><label><input form="notify" type="checkbox" name="consent" required> I agree to receive a confirmation email and one availability announcement. I have read the <a href="/privacy.html">privacy information</a>.</label><div hidden aria-hidden="true"><label>Website<input form="notify" name="website" tabindex="-1" autocomplete="off"></label></div><div id="waitlist-security"></div><p id="waitlist-status" class="quiet" role="status" aria-live="polite"></p></div>
+<p class="quiet">No newsletters. No marketing noise. Just one announcement when PlannerAgent.ai becomes available.</p>
+</section>
+</section>
+<aside class="visual" aria-label="PlannerAgent logo"><img class="logo-img" src="/Logo_PlannerAgent_Landing_APPROVATO_2026-11-15.png" alt="PlannerAgent" width="979" height="478"></aside>
+</main>
+<section class="page-tail" aria-label="AI Operational Governance reference"><div class="tail-caption">The discipline behind the system</div><div class="tail-link"><a href="https://aioperationalgovernance.com/" target="_blank" rel="noopener">aioperationalgovernance.com ↗</a></div></section><footer class="bottom"><div>© PlannerAgent.ai · An Enterprise Participant Governance system</div><div><span class="demo">Email confirmation required · <a href="/privacy.html">Privacy</a></span></div></footer>
+</div>
+<script src="/waitlist.js" defer></script>
+</body></html>

@@ -172,7 +172,7 @@ async function capability(request, env, action, now) {
     if (!validFormat) return json({ message: 'Invalid or expired link.' }, 400);
     const digest = await sha(value.token);
     if (!await quota(env, digest, 'confirm-token', now, 60000, 10)) return throttled();
-    const row = await env.WAITLIST_DB.prepare('UPDATE waitlist_subscribers SET confirmed_at=COALESCE(confirmed_at,?),contact_expires_at=? WHERE confirm_hash=? AND confirm_until>=? AND revoked_at IS NULL AND erased_at IS NULL AND contact_expires_at>? AND EXISTS(SELECT 1 FROM waitlist_campaign WHERE closed_at IS NULL AND finalized_at IS NULL AND end_at>?) RETURNING id')
+    const row = await env.WAITLIST_DB.prepare('UPDATE waitlist_subscribers SET confirmed_at=COALESCE(confirmed_at,?),contact_expires_at=CASE WHEN confirmed_at IS NULL THEN ? ELSE contact_expires_at END WHERE confirm_hash=? AND confirm_until>=? AND revoked_at IS NULL AND erased_at IS NULL AND contact_expires_at>? AND EXISTS(SELECT 1 FROM waitlist_campaign WHERE closed_at IS NULL AND finalized_at IS NULL AND end_at>?) RETURNING id')
       .bind(now,evidenceEnd(c),digest,now,now,now).first();
     return row ? json({ message: 'Your request is confirmed. You will receive one availability announcement.' }) : json({ message: 'Invalid or expired link. You can request a new confirmation from the landing page.' }, 400);
   }

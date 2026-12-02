@@ -70,6 +70,14 @@ Retention preserves the earlier applicable deadline. Pending contact data is due
 
 The landing uses local Sora. Turnstile is the existing external browser script, with email delivery performed server-side. Capability pages remove tokens from the URL fragment. Do not add analytics or query-token tracking.
 
+## Scheduled retention maintenance (04B)
+
+The dedicated MVP Worker exports a scheduled handler. Proposed Cron is `0 * * * *` (hourly UTC) for a separately authorized Worker deployment. The source does not configure a live trigger or expose an HTTP maintenance endpoint. It uses actual execution time and the dedicated WAITLIST_DB, campaign cutoff and suppression key configuration, independently of traffic, admission and email flags.
+
+Use the existing host event and Worker log surfaces after hosted qualification. Compare each expected hourly tick with an invocation and its `waitlist_maintenance` outcome. Investigate a missing tick once the operational grace period expires, consecutive failures, or persistent pending overdue-work flags. Monitor account quotas, trigger and Worker version, and storage binding and key continuity without exporting subject data. A crash or platform limit can prevent outcome logging; treat missing outcome as an incomplete invocation.
+
+Use the next scheduled execution to retry automatically. An authorized operator can first diagnose configuration or quota issues, then observe the next tick or use a separately authorized invocation of the same Worker scheduler path with the correct WAITLIST_DB. Repeat until pending flags clear, and after sealing require terminalComplete. Escalate persistent overdue or legacy work and residual integrity anomalies without changing deadlines, clearing suppression or deleting reservations manually. No scheduler action or external alerting is enabled by this change.
+
 ## Separate publication plan — NOT executed
 
 1. Review code/tests, approve privacy/retention/support, sender/message and abuse limits. Browser visual QA remains to be performed; the automated test verifies source preservation only.

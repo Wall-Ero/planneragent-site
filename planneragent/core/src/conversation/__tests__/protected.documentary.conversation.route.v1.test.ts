@@ -3,6 +3,7 @@ import worker from "../../worker";
 import type { Env } from "../../types/env";
 
 import { createHash } from "node:crypto";
+import { createOperationalDomainEvidenceProfileV1 } from "../../cognition/canonical.operational.roles.v1";
 import gateway from "../../../../gateway/src/index";
 import { AnonymousConversationClientV1 } from "../../../../ui/conversation.client";
 import {
@@ -604,3 +605,200 @@ it("removes completed and pending protected Cockpit turns on the existing identi
     vi.unstubAllGlobals();
   }
 });
+
+type StagingRow = Readonly<{
+  task_id: string; state_ref: string;
+  predecessors?: Readonly<{ complete: boolean; task_ids: readonly string[] }>;
+  prerequisites?: Readonly<{ complete: boolean; items: readonly Readonly<{
+    ref: string; status: "SATISFIED" | "UNSATISFIED" | "UNKNOWN"; evidence_ref: string;
+  }>[] }>;
+}>;
+const noPredecessors = { complete: true, task_ids: [] };
+const noPrerequisites = { complete: true, items: [] };
+const readyRow = (task_id: string, extra: Partial<StagingRow> = {}) => ({
+  task_id, state_ref: "state:READY", predecessors: noPredecessors, prerequisites: noPrerequisites, ...extra,
+});
+async function stagingFixture(rows: readonly StagingRow[], options: {
+  complete?: boolean; historical?: boolean; expired?: boolean; variant?: Variant; corrupt?: boolean;
+} = {}) {
+  const f = fixture(options.variant);
+  const original = (await f.dependencies.sources.find({
+    correlation_id: "request:original", tenant_id: tenant, company_id: company, requested_scope: scope,
+  }))[0]!;
+  const { profile_digest } = await createOperationalDomainEvidenceProfileV1({
+    version: 1, profile_ref: "profile:fixture:dev02", domain_ref: `domain:${scope.domain}`, profile_version: "1",
+    supported_subject_kinds: ["PROJECT_ACTIVITY"], relationship_family_ref: "relationships:project",
+    evidence_mappings: [{ evidence_kind: "ACTIVITY_STATUS", role: "OBSERVATION", modality: "SNAPSHOT" }],
+  });
+  const document = JSON.stringify({
+    version: 1, source_identity_ref: "origin:fixture", revision_ref: "revision:synthetic:1",
+    source_snapshot_ref: "snapshot:fixture", tenant_id: tenant, company_id: company, governed_scope_ref: "project:DEV-02",
+    stream_id: "DEV-02", acquired_at: issued, profile_digest,
+    activity_coverage_complete: options.complete ?? true,
+    rows: rows.map((row, i) => ({ ...row, stream_id: "DEV-02", sheet_id: 42, row_number: i + 2,
+      observed_at: issued, effective_from: issued, effective_until: options.expired ? asOf : expiry })),
+  });
+  const expected_sha256 = createHash("sha256").update(document).digest("hex");
+  const retention = await createCanonicalDocumentaryEvidenceRetentionV1({
+    tenant_id: tenant, evaluation_scope: original.evaluation_scope, composition: null,
+    selected_entries: [{ ...original.retention.entries[0]!, source_document_digest: expected_sha256,
+      source_observation_time: options.historical ? { kind: "UNKNOWN" } : { kind: "INSTANT", at: issued } }],
+  });
+  const admission = { ...original, retention, expected_sha256, retention_id: retention.retention_id };
+  const manifest = JSON.stringify({
+    version: 1, classification: "SYNTHETIC_STAGING_ONLY", admission, revision_ref: "revision:synthetic:1",
+    profile_digest, task_sheet_id: 42, valid_from: issued, valid_until: expiry, historical_only: options.historical ?? false,
+  });
+  const readManifest = vi.fn(() => manifest);
+  const readDocument = vi.fn(() => options.corrupt ? document + " " : document);
+  const env = {
+    ENVIRONMENT: "staging", POLICIES_DB: f.dependencies.db,
+    ACT022_DOCUMENTARY_PROFILE: "DEV02_SYNTHETIC_V1",
+    get ACT022_DOCUMENTARY_ADMISSION_V1() { return readManifest(); },
+    get ACT022_DOCUMENTARY_BYTES_V1() { return readDocument(); },
+  } as unknown as Env;
+  const waitUntil = vi.fn();
+  const dispatch = (req: Request) => worker.fetch(req, env, { waitUntil } as unknown as ExecutionContext);
+  return { f, dispatch, env, readManifest, readDocument, waitUntil, retention_id: retention.retention_id };
+}
+async function atStagingTime(run: () => Promise<void>) {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(asOf));
+  const provider = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("provider forbidden"));
+  try {
+    await run();
+    expect(provider).not.toHaveBeenCalled();
+  } finally {
+    provider.mockRestore();
+    clock.mockRestore();
+  }
+}
+
+it("binds two live requests at the Worker to the same immutable original retention", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([
+    readyRow("synthetic-completed", { state_ref: "state:DONE" }),
+    readyRow("synthetic-next", { predecessors: { complete: true, task_ids: ["synthetic-completed"] } }),
+  ]);
+  const fetcher: typeof fetch = (input, init) => {
+    const req = new Request(new URL(String(input), origin), init);
+    req.headers.set("cookie", cookie);
+    return gateway.fetch(req as Parameters<typeof gateway.fetch>[0], { CORE: { fetch: stage.dispatch } });
+  };
+  const client = new AnonymousConversationClientV1(fetcher);
+  const first = await client.send(CURRENT);
+  const second = await client.send(CURRENT);
+  for (const response of [first, second]) expect(response).toMatchObject({ status: "RESPONSE", response: {
+    outcome: "CURRENT_OBSERVATION", current_next_step_candidate_id: "synthetic-next", candidate_reason: "UNIQUE_ELIGIBLE",
+    stream_id: "DEV-02", synthetic: true, original_retention_id: stage.retention_id,
+  } });
+  expect(first).not.toEqual(second);
+  expect(stage.waitUntil).not.toHaveBeenCalled();
+}));
+
+it.each([
+  { name: "attested empty lists", rows: [readyRow("A")], reason: "UNIQUE_ELIGIBLE", candidate: "A" },
+  { name: "satisfied external prerequisite", rows: [readyRow("A", {
+    prerequisites: { complete: true, items: [{ ref: "check:1", status: "SATISFIED", evidence_ref: "attestation:1" }] },
+  })], reason: "UNIQUE_ELIGIBLE", candidate: "A" },
+  { name: "unsatisfied external prerequisite", rows: [readyRow("A", {
+    prerequisites: { complete: true, items: [{ ref: "check:1", status: "UNSATISFIED", evidence_ref: "attestation:1" }] },
+  })], reason: "NO_ELIGIBLE", candidate: null },
+  { name: "unknown external prerequisite", rows: [readyRow("A", {
+    prerequisites: { complete: true, items: [{ ref: "check:1", status: "UNKNOWN", evidence_ref: "attestation:1" }] },
+  })], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "unknown predecessor list", rows: [readyRow("A", { predecessors: undefined })], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "incomplete predecessor list", rows: [readyRow("A", {
+    predecessors: { complete: false, task_ids: [] },
+  })], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "incomplete dataset coverage", rows: [readyRow("A")], complete: false, reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "outside scope predecessor", rows: [readyRow("A", {
+    predecessors: { complete: true, task_ids: ["OUTSIDE"] },
+  })], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "cycle", rows: [readyRow("A", { predecessors: { complete: true, task_ids: ["B"] } }),
+    readyRow("B", { predecessors: { complete: true, task_ids: ["A"] } })], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "contradictory completed predecessor", rows: [
+    readyRow("A", { predecessors: { complete: true, task_ids: ["B"] } }),
+    readyRow("B", { state_ref: "state:DONE", predecessors: { complete: true, task_ids: ["C"] } }), readyRow("C"),
+  ], reason: "INCOMPLETE_EVIDENCE", candidate: null },
+  { name: "two eligible activities while their successor remains blocked", rows: [readyRow("A"),
+    readyRow("B", { predecessors: { complete: true, task_ids: ["A"] } }), readyRow("C")],
+    reason: "AMBIGUOUS", candidate: null },
+  { name: "one eligible activity with an unsatisfied successor", rows: [readyRow("A"),
+    readyRow("B", { predecessors: { complete: true, task_ids: ["A"] } })], reason: "UNIQUE_ELIGIBLE", candidate: "A" },
+] as const)("keeps current observations with $name", async test => atStagingTime(async () => {
+  const stage = await stagingFixture(test.rows, { complete: "complete" in test ? test.complete : true });
+  await expectProtected(await stage.dispatch(request(CURRENT)), 200, {
+    outcome: "CURRENT_OBSERVATION", text: expect.stringContaining("fixture sintetica di staging"),
+    current_next_step_candidate_id: test.candidate, candidate_reason: test.reason,
+    candidate_evidence_refs: test.candidate ? expect.arrayContaining([expect.stringContaining("/sha256:")]) : [],
+  });
+}));
+
+it("also returns historical observations with attested provenance in staging", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([readyRow("A")], { historical: true });
+  await expectProtected(await stage.dispatch(request()), 200, {
+    outcome: "HISTORICAL_OBSERVATION", current_next_step_candidate_id: null,
+    acquired_at: issued, provenance_refs: expect.arrayContaining([provenance]),
+    text: expect.stringContaining("fixture sintetica di staging"),
+  });
+  await expectProtected(await stage.dispatch(request(CURRENT)), 200, {
+    outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
+  });
+}));
+
+it("abstains from expired documentary effects with authorization still valid", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([readyRow("A")], { expired: true });
+  await expectProtected(await stage.dispatch(request(CURRENT)), 200, {
+    outcome: "ABSTAINED", reason: "CURRENT_UNVERIFIABLE", current_next_step_candidate_id: null,
+  });
+}));
+
+it.each(["revoked-session", "expired-session", "revoked-proof", "expired-proof", "company"] as const)(
+  "applies %s before touching staging admission or bytes", async variant => atStagingTime(async () => {
+    const stage = await stagingFixture([readyRow("A")], { variant });
+    stage.readManifest.mockClear();
+    const response = await stage.dispatch(request(CURRENT));
+    expect(response.status).toBe(variant.endsWith("session") ? 401 : 403);
+    expect(stage.readManifest).not.toHaveBeenCalled();
+    expect(stage.readDocument).not.toHaveBeenCalled();
+  }),
+);
+
+it("denies digest substitution, keeps staging closed to public routes and leaves production disabled", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([readyRow("A")], { corrupt: true });
+  await expectProtected(await stage.dispatch(request(CURRENT)), 404, { error: "EVIDENCE_UNAVAILABLE" });
+  expect((await stage.dispatch(request("Domanda pubblica"))).status).toBe(404);
+  expect((await stage.dispatch(new Request(`${origin}/identity/email/challenge`, { method: "POST" }))).status).toBe(404);
+  expect((await stage.dispatch(new Request(`${origin}/analyze`, { method: "POST" }))).status).toBe(404);
+  await worker.scheduled({} as ScheduledEvent, stage.env, { waitUntil: stage.waitUntil } as unknown as ExecutionContext);
+  stage.readDocument.mockClear();
+  stage.readManifest.mockClear();
+  const production = Object.create(stage.env) as Env;
+  Object.defineProperty(production, "ENVIRONMENT", { value: "production" });
+  await expectProtected(await worker.fetch(request(CURRENT), production), 503, { error: "SERVICE_UNAVAILABLE" });
+  expect(stage.readManifest).not.toHaveBeenCalled();
+  expect(stage.readDocument).not.toHaveBeenCalled();
+  expect(stage.waitUntil).not.toHaveBeenCalled();
+}));
+
+it("blocks disclosure when the effective proof is replaced during the staging read", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([readyRow("A")]);
+  const document = stage.readDocument();
+  stage.readDocument.mockClear();
+  stage.readDocument.mockImplementationOnce(() => {
+    stage.f.replaceProof();
+    return document;
+  });
+  await expectProtected(await stage.dispatch(request(CURRENT)), 403, { error: "DENIED" });
+  expect(stage.readDocument).toHaveBeenCalledOnce();
+}));
+
+it("blocks any substitution of the retained source revision within a staging request", async () => atStagingTime(async () => {
+  const stage = await stagingFixture([readyRow("A")]);
+  const original = JSON.parse(stage.readManifest());
+  stage.readManifest.mockClear();
+  stage.readManifest.mockReturnValueOnce(JSON.stringify(original)).mockReturnValueOnce(JSON.stringify({
+    ...original, revision_ref: "revision:synthetic:substituted",
+  }));
+  await expectProtected(await stage.dispatch(request(CURRENT)), 403, { error: "DENIED" });
+  expect(stage.readDocument).not.toHaveBeenCalled();
+}));

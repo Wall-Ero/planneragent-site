@@ -42,8 +42,10 @@ export class AnonymousConversationClientV1 {
       const body = await response.json() as AnonymousVisionConversationResponseV1 | AnonymousVisionConversationFailureV1 | ProtectedDocumentaryResponseV1;
       if (this.active?.requestId !== requestId) return { status: "STALE" };
       if (protectedIntent) {
-        const expectedOutcome = protectedIntent === "CURRENT_STATUS" ? "ABSTAINED" : "HISTORICAL_OBSERVATION";
-        return response.ok && isProtectedDocumentaryResponseV1(body, requestId) && body.outcome === expectedOutcome
+        return response.ok && isProtectedDocumentaryResponseV1(body, requestId) &&
+          (protectedIntent === "CURRENT_STATUS"
+            ? body.outcome === "ABSTAINED" || body.outcome === "CURRENT_OBSERVATION"
+            : body.outcome === "HISTORICAL_OBSERVATION")
           ? { status: "RESPONSE", response: body } : { status: "FAILURE" };
       }
       if (body && typeof body === "object" && "kind" in body && body.kind === PROTECTED_DOCUMENTARY_KIND_V1) {

@@ -20,6 +20,7 @@ import { onboardingRoutes } from "./onboarding/routes.onboarding";
 
 import type { Env } from "./types/env";
 import { trustSovereigntyReadinessResponse } from "./cryptography/release/trust.sovereignty.readiness.route";
+import { documentaryStagingDependenciesV1, isDocumentaryStagingV1 } from "./conversation/protected.documentary.staging.v1";
 import { conversationRequestBoundaryV1 } from "./conversation/protected.documentary.conversation.route.v1";
 import { anonymousVisionConversationRouteV1 } from "./conversation/anonymous.vision.conversation.route.v1";
 import { emailOwnershipRouteV1 } from "./operational-identity/email/email.ownership.route.v1";
@@ -37,6 +38,18 @@ export default {
   async fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(req.url);
+
+      if (isDocumentaryStagingV1(env)) {
+        if (url.pathname === "/conversation") {
+          return conversationRequestBoundaryV1(req, async () => new Response(null, {
+            status: 404, headers: { "cache-control": "no-store" },
+          }), documentaryStagingDependenciesV1(env));
+        }
+        if (url.pathname === "/identity/session" || url.pathname === "/identity/logout") {
+          return emailSessionRouteV1(req, env);
+        }
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
 
       if (url.pathname === "/conversation") {
         return conversationRequestBoundaryV1(req, publicRequest =>
@@ -201,6 +214,7 @@ console.log(
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    if (isDocumentaryStagingV1(env)) return;
     const input: GovernanceSchedulerInput = {
       now_iso: new Date().toISOString(),
       srl_decision_input: {

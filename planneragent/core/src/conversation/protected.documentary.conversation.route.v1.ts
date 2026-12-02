@@ -12,6 +12,11 @@ import {
   type ProtectedDocumentaryFailureV1, type ProtectedDocumentaryResponseV1,
 } from "./protected.documentary.conversation.contracts.v1";
 
+type StagingRows = ReturnType<typeof import("../reality/work.registry.source.admission.v1").readStagingWorkRegistryObservationV1>;
+type StagingObservation = StagingRows & Readonly<{
+  evidence_as_of: string; original_retention_id: string; revision_ref: string; historical: boolean;
+}>;
+
 type Resolver = typeof resolveDocumentaryAuthorityBindingV1;
 type DocumentaryBinding = NonNullable<Awaited<ReturnType<Resolver>>>;
 type Admission = Awaited<ReturnType<Parameters<Resolver>[3]["find"]>>[number];
@@ -24,6 +29,7 @@ type ProtectedHistoricalDependenciesV1 = Readonly<{
   requested_scope: Parameters<Resolver>[2]["requested_scope"];
   sources: Parameters<Resolver>[3];
   readHistoricalBytes: (binding: DocumentaryBinding) => Promise<Uint8Array | null>;
+  observeStagingBytes?: (binding: DocumentaryBinding, bytes: Uint8Array, evaluated_at: string) => StagingObservation;
 }>;
 
 function isInstant(value: unknown): value is string {
@@ -152,7 +158,7 @@ export async function conversationRequestBoundaryV1(
     };
 
     const initial = await resolve(firstAsOf);
-    if ("denied" in initial) return reject(initial.denied === 404 ? "EVIDENCE_UNAVAILABLE" : "DENIED", initial.denied);
+    if (initial.denied !== undefined) return reject(initial.denied === 404 ? "EVIDENCE_UNAVAILABLE" : "DENIED", initial.denied);
     const { admission, binding, stableSession, stableParticipation } = initial;
     const expected = {
       session: stableSession, participation: stableParticipation, authority_proof_ref: binding.authority_proof_ref,
@@ -163,7 +169,7 @@ export async function conversationRequestBoundaryV1(
       if (!isInstant(as_of) || as_of < lastAsOf) return false;
       lastAsOf = as_of;
       const current = await resolve(as_of, expected);
-      if ("denied" in current) return false;
+      if (current.denied !== undefined) return false;
       // The OAG proof commits to the actor and its binding. The reverified retention ID
       // commits to the original cutoff, evaluation time, scope, digest and provenance.
       return current.binding.admission_ref === binding.admission_ref &&
@@ -173,12 +179,15 @@ export async function conversationRequestBoundaryV1(
         current.binding.expected_sha256 === binding.expected_sha256 &&
         current.binding.retention_id === binding.retention_id;
     };
-    if (intent === "CURRENT_STATUS") {
+    const abstain = (reason: "HISTORICAL_ONLY" | "CURRENT_UNVERIFIABLE") => response({
+      ...envelope, outcome: "ABSTAINED", reason, current_next_step_candidate_id: null,
+      text: reason === "HISTORICAL_ONLY"
+        ? "Lo stato attuale non è verificabile dalle sole evidenze storiche ammesse. Nessuna prossima attività candidata."
+        : "L’evidenza ammessa non permette di verificare lo stato corrente. Nessuna prossima attività candidata.",
+    }, 200);
+    if (intent === "CURRENT_STATUS" && !dependencies.observeStagingBytes) {
       if (!await revalidate()) return reject("DENIED", 403);
-      return response({
-        ...envelope, outcome: "ABSTAINED", reason: "HISTORICAL_ONLY", current_next_step_candidate_id: null,
-        text: "Lo stato attuale non è verificabile dalle sole evidenze storiche ammesse. Nessuna prossima attività candidata.",
-      }, 200);
+      return abstain("HISTORICAL_ONLY");
     }
 
     const { entry } = await retrieveCanonicalDocumentaryEvidenceV1(admission.retention, binding.documentary_ref, {
@@ -192,6 +201,41 @@ export async function conversationRequestBoundaryV1(
     const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte =>
       byte.toString(16).padStart(2, "0")).join("");
     if (digest !== binding.expected_sha256) return reject("EVIDENCE_UNAVAILABLE", 404);
+    if (dependencies.observeStagingBytes) {
+      if (!await revalidate()) return reject("DENIED", 403);
+      let view: StagingObservation;
+      try {
+        view = dependencies.observeStagingBytes(binding, bytes, lastAsOf);
+      } catch {
+        return reject("EVIDENCE_UNAVAILABLE", 404);
+      }
+      const provenance_refs = [...new Set([...binding.provenance_refs, view.original_retention_id, ...view.row_refs, ...view.evidence_refs])];
+      if (intent === "HISTORICAL_STATUS") {
+        return response({
+          ...envelope, outcome: "HISTORICAL_OBSERVATION", current_next_step_candidate_id: null,
+          acquired_at: entry.documentary_acquired_at, provenance_refs,
+          text: `DEV-02 · fixture sintetica di staging. Osservazione storica acquisita il ${entry.documentary_acquired_at}.\n${view.text}\nProvenienza: ${provenance_refs.join(", ")}.`,
+        }, 200);
+      }
+      if (!view.current || lastAsOf >= view.valid_until) {
+        return abstain(view.historical ? "HISTORICAL_ONLY" : "CURRENT_UNVERIFIABLE");
+      }
+      const explanation = {
+        UNIQUE_ELIGIBLE: `Unica attività idonea secondo i prerequisiti attestati: ${view.candidate_id}.`,
+        INCOMPLETE_EVIDENCE: "Nessun candidato: copertura o prerequisiti non verificabili.",
+        AMBIGUOUS: "Nessun candidato: più attività risultano idonee.",
+        NO_ELIGIBLE: "Nessun candidato: nessuna attività soddisfa i requisiti attestati.",
+      }[view.reason];
+      const candidate = view.reason === "UNIQUE_ELIGIBLE"
+        ? { current_next_step_candidate_id: view.candidate_id, candidate_reason: view.reason, candidate_evidence_refs: view.evidence_refs }
+        : { current_next_step_candidate_id: null, candidate_reason: view.reason, candidate_evidence_refs: [] as const };
+      return response({
+        ...envelope, ...candidate, outcome: "CURRENT_OBSERVATION", synthetic: true, stream_id: "DEV-02",
+        acquired_at: entry.documentary_acquired_at, provenance_refs, revision_ref: view.revision_ref,
+        original_retention_id: view.original_retention_id, evidence_as_of: view.evidence_as_of, evaluated_at: lastAsOf,
+        text: `DEV-02 · fixture sintetica di staging · ${view.revision_ref}.\n${view.text}\n${explanation}`,
+      }, 200);
+    }
     const historicalText = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
     if (!historicalText) return reject("EVIDENCE_UNAVAILABLE", 404);
 

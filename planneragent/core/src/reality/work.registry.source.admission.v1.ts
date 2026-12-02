@@ -106,18 +106,25 @@ function parseTask(value: unknown, allowedStates: readonly string[], acquiredAt:
   };
 }
 
-/** The retained digest attests the immutable offline export before this resolver reads its bytes. */
-async function verifySnapshot(
-  bytes: Uint8Array, admission: AdmissionV1, config: ConfigurationV1, acquiredAt: string,
-) {
+type SnapshotContextV1 = SnapshotReferenceV1 & Readonly<{
+  documentary_ref: string;
+  expected_sha256: string;
+  tenant_id: string;
+  company_id: string;
+  profile_digest: string;
+  task_sheet_id: number;
+}>;
+
+// The digest is obtained from the independently retained admission before consuming these bytes.
+function readSnapshotRows(bytes: Uint8Array, admission: SnapshotContextV1, allowedStates: readonly string[], acquiredAt: string) {
   if (createHash("sha256").update(bytes).digest("hex") !== admission.expected_sha256) {
     throw new Error("WORK_REGISTRY_DIGEST_MISMATCH");
   }
-  const snapshot = record(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)));
+  const snapshot = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
   if (snapshot.version !== 1 || snapshot.source_identity_ref !== admission.source_identity_ref ||
       snapshot.revision_ref !== admission.revision_ref || snapshot.source_snapshot_ref !== admission.source_snapshot_ref ||
       snapshot.tenant_id !== admission.tenant_id || snapshot.company_id !== admission.company_id ||
-      snapshot.governed_scope_ref !== perimeter || snapshot.profile_digest !== config.profile.profile_digest ||
+      snapshot.governed_scope_ref !== perimeter || snapshot.profile_digest !== admission.profile_digest ||
       snapshot.stream_id !== stream || snapshot.acquired_at !== acquiredAt ||
       !Array.isArray(snapshot.rows) || snapshot.rows.length === 0) {
     throw new Error("WORK_REGISTRY_SNAPSHOT_MISMATCH");
@@ -125,21 +132,102 @@ async function verifySnapshot(
 
   const tasks = new Set<string>();
   const sourceRows = new Set<string>();
-  const rows = [];
-  for (const row of snapshot.rows) {
-    const task = parseTask(row, config.allowed_state_refs, acquiredAt);
+  const rows = snapshot.rows.map(value => {
+    const raw = record(value);
+    const task = parseTask(raw, allowedStates, acquiredAt);
     if (task.sheet_id !== admission.task_sheet_id) throw new Error("WORK_REGISTRY_TASK_SHEET_MISMATCH");
     const source_row_ref = `${admission.documentary_ref}/sha256:${admission.expected_sha256}/${task.sheet_id}/${task.row_number}`;
     if (tasks.has(task.task_id) || sourceRows.has(source_row_ref)) throw new Error("WORK_REGISTRY_DUPLICATE_TASK_OR_ROW");
     tasks.add(task.task_id);
     sourceRows.add(source_row_ref);
+    return { task, raw, source_row_ref };
+  });
+  return { rows, complete: snapshot.activity_coverage_complete === true };
+}
+
+async function verifySnapshot(bytes: Uint8Array, admission: AdmissionV1, config: ConfigurationV1, acquiredAt: string) {
+  const { rows } = readSnapshotRows(bytes, { ...admission, profile_digest: config.profile.profile_digest }, config.allowed_state_refs, acquiredAt);
+  return Promise.all(rows.map(async ({ task, source_row_ref }) => {
     const subject = await createOperationalSubjectRefV1({
       version: 1, tenant_id: admission.tenant_id, company_id: admission.company_id, profile: config.profile,
       subject_kind: subjectKind, subject_ref: `${perimeter}/${task.task_id}`,
     });
-    rows.push({ ...task, subject_id: subject.subject_id, source_row_ref });
+    return { ...task, subject_id: subject.subject_id, source_row_ref };
+  }));
+}
+
+function attestedList(value: unknown, key: "task_ids" | "items"): readonly unknown[] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const list = value as Record<string, unknown>;
+  return list.complete === true && Array.isArray(list[key]) ? list[key] : undefined;
+}
+
+function readEligibility(rows: ReturnType<typeof readSnapshotRows>["rows"], complete: boolean) {
+  const none = (reason: "INCOMPLETE_EVIDENCE" | "NO_ELIGIBLE" | "AMBIGUOUS") =>
+    ({ candidate_id: null, reason, evidence_refs: [] } as const);
+  if (!complete) return none("INCOMPLETE_EVIDENCE");
+  const byId = new Map(rows.map(row => [row.task.task_id, row]));
+  const dependencies = new Map<string, readonly string[]>();
+  const prerequisiteReferences = new Map<string, string[]>();
+  const blocked = new Set<string>();
+  for (const { raw, task } of rows) {
+    const predecessors = attestedList(raw.predecessors, "task_ids");
+    const prerequisites = attestedList(raw.prerequisites, "items");
+    if (!predecessors?.every((id): id is string => isRef(id) && byId.has(id)) ||
+        new Set(predecessors).size !== predecessors.length || !prerequisites) return none("INCOMPLETE_EVIDENCE");
+    dependencies.set(task.task_id, predecessors);
+    const seen = new Set<string>();
+    const refs: string[] = [];
+    for (const input of prerequisites) {
+      if (!input || typeof input !== "object" || Array.isArray(input)) return none("INCOMPLETE_EVIDENCE");
+      const { ref, status, evidence_ref } = record(input);
+      if (!isRef(ref) || seen.has(ref) || !isRef(evidence_ref) ||
+          (status !== "SATISFIED" && status !== "UNSATISFIED")) return none("INCOMPLETE_EVIDENCE");
+      seen.add(ref);
+      refs.push(evidence_ref);
+      if (status === "UNSATISFIED") blocked.add(task.task_id);
+    }
+    prerequisiteReferences.set(task.task_id, refs);
   }
-  return rows;
+  // Consume the dependency graph without inferring an order for eligible tasks.
+  const resolved = new Set<string>();
+  while (resolved.size < rows.length) {
+    const before = resolved.size;
+    for (const [id, predecessors] of dependencies) {
+      if (predecessors.every(predecessor => resolved.has(predecessor))) resolved.add(id);
+    }
+    if (before === resolved.size) return none("INCOMPLETE_EVIDENCE");
+  }
+  // A completed task whose own prerequisites contradict completion cannot support a successor.
+  if (rows.some(({ task }) => task.state_ref === "state:DONE" && (blocked.has(task.task_id) ||
+      dependencies.get(task.task_id)!.some(id => byId.get(id)!.task.state_ref !== "state:DONE")))) {
+    return none("INCOMPLETE_EVIDENCE");
+  }
+  const eligible = rows.filter(({ task }) => task.state_ref === "state:READY" && !blocked.has(task.task_id) &&
+    dependencies.get(task.task_id)!.every(id => byId.get(id)!.task.state_ref === "state:DONE" && !blocked.has(id)));
+  if (!eligible.length) return none("NO_ELIGIBLE");
+  if (eligible.length !== 1) return none("AMBIGUOUS");
+  const { task, source_row_ref } = eligible[0]!;
+  const evidence_refs = [...new Set([source_row_ref, ...prerequisiteReferences.get(task.task_id)!,
+    ...dependencies.get(task.task_id)!.flatMap(id => [byId.get(id)!.source_row_ref, ...prerequisiteReferences.get(id)!])])];
+  return { candidate_id: task.task_id, reason: "UNIQUE_ELIGIBLE", evidence_refs } as const;
+}
+
+export function readStagingWorkRegistryObservationV1(bytes: Uint8Array, context: SnapshotContextV1 & Readonly<{
+  acquired_at: string; observed_at?: string; evidence_as_of: string; evaluated_at: string;
+}>) {
+  const { rows, complete } = readSnapshotRows(bytes, context, ["state:READY", "state:DONE"], context.acquired_at);
+  const current = isInstant(context.observed_at) && context.observed_at <= context.acquired_at &&
+    context.acquired_at <= context.evidence_as_of && context.evidence_as_of <= context.evaluated_at &&
+    rows.every(({ task }) => task.observed_at && task.observed_at <= context.observed_at! &&
+      task.effective_from && task.effective_from <= context.evidence_as_of &&
+      task.effective_until && context.evaluated_at < task.effective_until);
+  const text = rows.map(({ task }) => `${task.task_id}: ${task.state_ref}`).join("\n");
+  const valid_until = rows.map(({ task }) => task.effective_until ?? "").sort()[0]!;
+  return {
+    text, valid_until, current, ...readEligibility(rows, complete),
+    row_refs: rows.map(row => row.source_row_ref),
+  };
 }
 
 export function createWorkRegistrySourceAdmissionResolverV1(configuration: ConfigurationV1, dependencies: DependenciesV1) {

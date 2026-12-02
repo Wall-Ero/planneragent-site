@@ -2,6 +2,17 @@
   "name": "planneragent-gateway",
   "compatibility_date": "2026-01-02",
   "main": "src/index.ts",
+  "assets": {
+    "directory": "../ui/dist",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/conversation",
+      "/identity/*",
+      "/plans/allowed",
+      "/analyze",
+      "/health"
+    ]
+  },
   "services": [
     {
       "binding": "CORE",

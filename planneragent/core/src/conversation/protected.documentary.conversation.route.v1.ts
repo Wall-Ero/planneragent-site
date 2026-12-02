@@ -1,4 +1,5 @@
 import { identifier } from "../operational-identity/contracts/identifiers.v1";
+import { parseSessionCookieV1 } from "../operational-identity/contracts/session.cookie.v1";
 import { D1OperationalIdentityRepositories } from "../operational-identity/persistence";
 import { D1ParticipationRepository } from "../operational-identity/participation/participation.persistence.d1";
 import { ParticipationRuntimeError } from "../operational-identity/participation/participation.contracts.v1";
@@ -24,18 +25,6 @@ type ProtectedHistoricalDependenciesV1 = Readonly<{
   sources: Parameters<Resolver>[3];
   readHistoricalBytes: (binding: DocumentaryBinding) => Promise<Uint8Array | null>;
 }>;
-
-function protectedSessionId(request: Request) {
-  const raw = request.headers.get("cookie") ?? "";
-  const values = raw.split(";").map(part => part.trim()).filter(part => /^planneragent_session(?:\s*=|$)/u.test(part));
-  if (values.length !== 1 || !values[0]!.startsWith("planneragent_session=")) return null;
-  try {
-    const value = decodeURIComponent(values[0]!.slice("planneragent_session=".length));
-    return identifier("SessionId", value);
-  } catch {
-    return null;
-  }
-}
 
 function isInstant(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
@@ -72,8 +61,9 @@ export async function conversationRequestBoundaryV1(
       !parseAnonymousVisionConversationRequestV1(body)) return reject("INVALID_REQUEST", 400);
   let correlation_id;
   try { correlation_id = identifier("CorrelationId", request_id); } catch { return reject("INVALID_REQUEST", 400); }
-  const session_id = protectedSessionId(request);
-  if (!session_id) return reject("DENIED", 401);
+  const cookie = parseSessionCookieV1(request.headers.get("cookie"));
+  if (cookie.status !== "VALID") return reject("DENIED", 401);
+  const session_id = cookie.sessionId;
   if (!dependencies) return reject("SERVICE_UNAVAILABLE", 503);
 
   try {

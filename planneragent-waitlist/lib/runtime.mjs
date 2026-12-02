@@ -1,7 +1,7 @@
 import {createInvite, chooseVision} from './vision.mjs';
 import {campaign, evidenceEnd, suppression, RETENTION, batch} from './retention.mjs';
 const PURPOSE = 'single-availability-announcement';
-const CONSENT = 'availability-v1';
+const CONSENT = 'availability-v2';
 const TTL = 24 * 60 * 60 * 1000;
 const GENERIC = { message: 'If eligible, you will receive an email with the next step. Please check your inbox and spam folder.' };
 const headers = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
@@ -100,7 +100,8 @@ async function subscribe(request, env, fetcher, now) {
   if (value.website) return json(GENERIC, 202);
   if (!await rate(env, request, now)) return throttled(3600);
   const address = email(value.email);
-  if (!address || value.consent !== true || value.consent_version !== CONSENT) return json({ message: 'Enter a valid email address and accept the notification privacy information.' }, 400);
+  if (!address || value.consent !== true) return json({ message: 'Enter a valid email address and accept the notification privacy information.' }, 400);
+  if (value.consent_version !== CONSENT) return json({ code: 'CONSENT_VERSION_MISMATCH', message: 'Reload this page, read the current privacy information, and give your consent again.' }, 409);
   if (!await turnstile(env, request, value.turnstile, fetcher)) return json({ message: 'Please complete the security check again.' }, 400);
   const c=await campaign(env,now,true), digest=await suppression(env,address), db=env.WAITLIST_DB;
   if(await db.prepare('SELECT id FROM waitlist_subscribers WHERE suppression_hmac IS NULL LIMIT 1').first()) throw new Error('migration-pending');
@@ -118,10 +119,10 @@ async function subscribe(request, env, fetcher, now) {
   ]);
   let subscriberId=id;
   if(!changes(inserted[0])) {
-    const renewed=await db.prepare(`UPDATE waitlist_subscribers SET confirm_hash=?,confirm_until=?,revoke_hash=?,consent_at=?,confirmation_status='reserved',confirmation_message_id=NULL
+    const renewed=await db.prepare(`UPDATE waitlist_subscribers SET confirm_hash=?,confirm_until=?,revoke_hash=?,consent_version=?,consent_at=?,confirmation_status='reserved',confirmation_message_id=NULL
      WHERE suppression_hmac=? AND confirmed_at IS NULL AND revoked_at IS NULL AND erased_at IS NULL AND contact_expires_at>? AND confirm_until<?
      AND EXISTS(SELECT 1 FROM waitlist_campaign WHERE closed_at IS NULL AND finalized_at IS NULL AND end_at>?) RETURNING id`)
-     .bind(confirmHash,now+TTL,revokeHash,now,digest,now,now,now).first();
+     .bind(confirmHash,now+TTL,revokeHash,CONSENT,now,digest,now,now,now).first();
     if(!renewed)return json(GENERIC,202);
     subscriberId=renewed.id;
     await event(db,subscriberId,'confirmation','reserved',now);
@@ -239,7 +240,8 @@ export async function handle(request, env, deps = {}) {
     if (!['vision','config','subscribe','confirm','revoke','admin/announce','admin/status','admin/reconcile','admin/close'].includes(action)) return json({ message: 'Not found.' }, 404);
     storageReady(env);
     if (url.origin !== origin(env)) return json({ message: 'Origin not allowed.' }, 403);
-    if (action === 'config' && request.method === 'GET') { admissionReady(env); await campaign(env,now,true); return json({ site_key: env.WAITLIST_TURNSTILE_SITE_KEY, consent_version: CONSENT }); }
+    // Do not populate the legacy client's consent_version from the server.
+    if (action === 'config' && request.method === 'GET') { admissionReady(env); await campaign(env,now,true); return json({ site_key: env.WAITLIST_TURNSTILE_SITE_KEY, notice_consent_version: CONSENT }); }
     if (request.method !== 'POST') return json({ message: 'Method not allowed.' }, 405);
     const suppliedOrigin = request.headers.get('Origin');
     if ((!action.startsWith('admin/') && suppliedOrigin !== origin(env)) || (suppliedOrigin && suppliedOrigin !== origin(env))) return json({ message: 'Origin not allowed.' }, 403);

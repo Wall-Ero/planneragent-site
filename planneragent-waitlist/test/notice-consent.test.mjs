@@ -119,7 +119,7 @@ test('offline runtime binding, renewal and campaign regressions with synthetic S
       WAITLIST_ADMIN_TOKEN: 'a'.repeat(32), WAITLIST_RESEND_API_KEY: 'synthetic',
       WAITLIST_FROM: 'sender@example.test', WAITLIST_TURNSTILE_SECRET: 'synthetic',
       WAITLIST_TURNSTILE_SITE_KEY: 'synthetic', WAITLIST_PRIVACY_READY: 'true',
-      WAITLIST_SEND_ENABLED: 'false', WAITLIST_VISION_ENABLED: 'false',
+      WAITLIST_CONFIRMATION_SEND_ENABLED: 'true', WAITLIST_SEND_ENABLED: 'false', WAITLIST_VISION_ENABLED: 'false',
       WAITLIST_AVAILABILITY_URL: origin,
     };
     const mail = [];
@@ -138,7 +138,7 @@ test('offline runtime binding, renewal and campaign regressions with synthetic S
           }
           assert.equal(url, 'https://api.resend.com/emails');
           mail.push({ ...JSON.parse(options.body), key: options.headers['Idempotency-Key'] });
-          return Response.json({ id: 'synthetic-' + mail.length });
+          return Response.json({ id: '00000000-0000-4000-8000-' + String(mail.length).padStart(12, '0') });
         },
       });
     }
@@ -189,6 +189,7 @@ test('offline runtime binding, renewal and campaign regressions with synthetic S
     assert.equal((await call('confirm', { token: confirmation })).status, 200);
     assert.equal(row().contact_expires_at, Date.parse(end) + 30 * day);
     assert.equal((await call('admin/announce', { subscriber_id: submitted.id })).status, 503);
+    env.WAITLIST_CONFIRMATION_SEND_ENABLED = 'false';
     env.WAITLIST_SEND_ENABLED = 'true'; // Synthetic request only.
     assert.equal((await call('admin/announce', { subscriber_id: submitted.id })).status, 202);
     assert.equal(row().contact_expires_at, now + 30 * day);
@@ -209,4 +210,254 @@ test('offline runtime binding, renewal and campaign regressions with synthetic S
     await maintain(env, now + 30 * day);
     assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM waitlist_contacts').get().n, 0);
   } finally { sql.close(); }
+});
+
+const providerId = '00000000-0000-4000-8000-000000000001';
+const fixtureEnd = '2028-09-30T22:00:00.000Z';
+const approvedForm = { email: 'person@example.test', consent: true, consent_version: v2, turnstile: 'synthetic' };
+
+async function hardeningFixture(t) {
+  const { sql, binding } = database();
+  t.after(() => sql.close());
+  const fixture = { now: Date.parse('2028-09-10T12:00:00Z'), sends: [], afterReservation: null, response: null };
+  const env = fixture.env = {
+    WAITLIST_DB: { ...binding, async batch(items) {
+      const results = binding.batch(items);
+      if (items.some(item => item.reservesAnnouncement) && results[0].meta.changes === 1) {
+        await fixture.afterReservation?.();
+      }
+      return results;
+    }, prepare(query) {
+      const item = binding.prepare(query);
+      if (query.startsWith('INSERT INTO waitlist_announcement_attempts')) {
+        const bind = item.bind;
+        item.bind = (...args) => ({ ...bind(...args), reservesAnnouncement: true });
+      }
+      return item;
+    } },
+    WAITLIST_CAMPAIGN_END_AT: fixtureEnd, WAITLIST_PUBLIC_ORIGIN: origin,
+    WAITLIST_RATE_HMAC_SECRET: 'r'.repeat(32), WAITLIST_SUPPRESSION_HMAC_SECRET: 's'.repeat(32),
+    WAITLIST_ADMIN_TOKEN: 'a'.repeat(32), WAITLIST_RESEND_API_KEY: 'synthetic',
+    WAITLIST_FROM: 'sender@example.test', WAITLIST_TURNSTILE_SECRET: 'synthetic',
+    WAITLIST_TURNSTILE_SITE_KEY: 'synthetic', WAITLIST_PRIVACY_READY: 'true',
+    WAITLIST_CONFIRMATION_SEND_ENABLED: 'true', WAITLIST_SEND_ENABLED: 'false',
+    WAITLIST_VISION_ENABLED: 'false', WAITLIST_AVAILABILITY_URL: origin,
+  };
+  let ip = 0;
+  fixture.call = (action, data) => handle(new Request(origin + '/api/waitlist/' + action, data === undefined ? undefined : {
+    method: 'POST', headers: { origin, 'content-type': 'application/json',
+      authorization: 'Bearer ' + env.WAITLIST_ADMIN_TOKEN, 'CF-Connecting-IP': '192.0.2.' + ++ip },
+    body: JSON.stringify(data),
+  }), env, { now: () => fixture.now, fetch: async (url, options) => {
+    if (url === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      return Response.json({ success: true, hostname: 'waitlist.example.test', action: 'waitlist' });
+    }
+    assert.equal(url, 'https://api.resend.com/emails');
+    const message = JSON.parse(options.body);
+    fixture.sends.push(message);
+    if (fixture.response) return fixture.response(message);
+    return Response.json({ id: providerId });
+  } });
+  fixture.sql = sql;
+  fixture.subscriber = () => sql.prepare('SELECT * FROM waitlist_subscribers').get();
+  fixture.attempt = () => sql.prepare('SELECT * FROM waitlist_announcement_attempts').get();
+  fixture.confirm = async () => {
+    assert.equal((await fixture.call('subscribe', approvedForm)).status, 202);
+    const token = fixture.sends.at(-1).text.match(/confirm\.html#([a-f0-9]{64})/)[1];
+    assert.equal((await fixture.call('confirm', { token })).status, 200);
+    fixture.id = fixture.subscriber().id;
+    env.WAITLIST_CONFIRMATION_SEND_ENABLED = 'false';
+    env.WAITLIST_SEND_ENABLED = 'true';
+  };
+  fixture.announce = () => fixture.call('admin/announce', { subscriber_id: fixture.id });
+  fixture.reconcile = (status, evidence_reason, extra = {}) => fixture.call('admin/reconcile', {
+    subscriber_id: fixture.id, status, evidence_reason, ...extra,
+  });
+  return fixture;
+}
+
+test('announcement denies invalid durable state and the exact deadline boundary', async t => {
+  for (const [label, invalidate] of [
+    ['unconfirmed', f => f.sql.exec('UPDATE waitlist_subscribers SET confirmed_at=NULL')],
+    ['withdrawn', f => f.sql.exec('UPDATE waitlist_subscribers SET revoked_at=1')],
+    ['erased', f => f.sql.exec('UPDATE waitlist_subscribers SET erased_at=1')],
+    ['no contact', f => f.sql.exec('DELETE FROM waitlist_contacts')],
+    ['null expiry', f => f.sql.exec('UPDATE waitlist_subscribers SET contact_expires_at=NULL')],
+    ['expired contact', f => f.sql.prepare('UPDATE waitlist_subscribers SET contact_expires_at=?').run(f.now-1)],
+    ['contact boundary', f => f.sql.prepare('UPDATE waitlist_subscribers SET contact_expires_at=?').run(f.now)],
+    ['campaign boundary', f => { f.now = Date.parse(fixtureEnd); }],
+    ['expired campaign', f => { f.now = Date.parse(fixtureEnd) + 1; }],
+    ['closed', f => f.sql.prepare('UPDATE waitlist_campaign SET closed_at=?').run(f.now)],
+    ['finalized', f => f.sql.prepare('UPDATE waitlist_campaign SET finalized_at=?').run(f.now)],
+  ]) {
+    await t.test(label, async sub => {
+      const f = await hardeningFixture(sub);
+      await f.confirm();
+      invalidate(f);
+      assert.equal((await f.announce()).status, 409);
+      assert.equal(f.attempt(), undefined);
+      assert.equal(f.sends.length, 1);
+    });
+  }
+});
+
+test('reservation cannot dispatch after concurrent withdrawal, closure, erasure or clock advance', async t => {
+  for (const [label, invalidate] of [
+    ['withdrawal', async f => {
+      const token = f.sends[0].text.match(/revoke\.html#([a-f0-9]{64})/)[1];
+      assert.equal((await f.call('revoke', { token })).status, 200);
+    }],
+    ['closure', async f => { assert.equal((await f.call('admin/close', {})).status, 200); }],
+    ['erasure', async f => {
+      f.sql.prepare('UPDATE waitlist_subscribers SET contact_expires_at=?').run(f.now);
+      await maintain(f.env, f.now);
+    }],
+    ['deadline', f => { f.now = Date.parse(fixtureEnd); }],
+  ]) {
+    await t.test(label, async sub => {
+      const f = await hardeningFixture(sub);
+      await f.confirm();
+      f.afterReservation = () => invalidate(f);
+      assert.equal((await f.announce()).status, 409);
+      assert.equal(f.attempt().status, 'cancelled');
+      assert.equal(f.subscriber().announcement_revoke_hash, null);
+      assert.equal(f.sends.length, 1);
+      assert.equal((await f.announce()).status, 409);
+    });
+  }
+});
+
+test('late confirmation cannot restore provider data after expiry, erasure, or finalization', async t => {
+  for (const state of ['expired', 'erased', 'finalized']) {
+    await t.test(state, async sub => {
+      const f = await hardeningFixture(sub);
+      f.response = async () => {
+        if (state === 'expired') f.now += 7 * day;
+        if (state === 'erased') await maintain(f.env, f.now += 7 * day);
+        if (state === 'finalized') {
+          f.now = Date.parse(fixtureEnd) + 30 * day;
+          await maintain(f.env, f.now);
+        }
+        return Response.json({ id: providerId });
+      };
+      assert.equal((await f.call('subscribe', approvedForm)).status, 202);
+      assert.equal(f.subscriber()?.confirmation_message_id ?? null, null);
+      assert.equal(f.sql.prepare("SELECT count(*) AS n FROM waitlist_delivery_events WHERE provider_message_id IS NOT NULL").get().n, 0);
+      if (state === 'finalized') {
+        assert.equal(f.subscriber(), undefined);
+        assert.equal(f.sql.prepare("SELECT total FROM waitlist_terminal_counts WHERE kind='confirmation' AND status='reserved'").get().total, 1);
+      }
+    });
+  }
+});
+
+test('late announcement cannot restore data after expiry, erasure or finalization', async t => {
+  for (const state of ['expired', 'erased', 'finalized']) {
+    await t.test(state, async sub => {
+      const f = await hardeningFixture(sub);
+      await f.confirm();
+      f.response = async () => {
+        if (state === 'expired') f.now += 30 * day;
+        if (state === 'erased') await maintain(f.env, f.now += 30 * day);
+        if (state === 'finalized') {
+          f.now = Date.parse(fixtureEnd) + 30 * day;
+          await maintain(f.env, f.now);
+        }
+        return Response.json({ id: providerId });
+      };
+      const result = await f.announce();
+      assert.equal(result.status, 202);
+      assert.equal((await result.json()).status, 'unrecorded');
+      assert.equal(f.attempt()?.provider_message_id ?? null, null);
+      assert.equal(f.sql.prepare("SELECT count(*) AS n FROM waitlist_delivery_events WHERE kind='announcement' AND provider_message_id IS NOT NULL").get().n, 0);
+      if (state === 'finalized') {
+        assert.equal(f.attempt(), undefined);
+        assert.equal(f.sql.prepare("SELECT total FROM waitlist_terminal_counts WHERE kind='announcement' AND status='reserved'").get().total, 1);
+      }
+      assert.equal((await f.announce()).status, 409);
+      assert.equal(f.sends.length, 2);
+    });
+  }
+});
+
+test('structured reconciliation prevails over a delayed response and rejects unsafe transitions', async t => {
+  const f = await hardeningFixture(t);
+  await f.confirm();
+  f.response = async () => {
+    assert.equal((await f.reconcile('accepted', 'provider_accepted', { note: 'person@example.test' })).status, 400);
+    assert.equal((await f.reconcile('accepted', 'person@example.test')).status, 400);
+    assert.equal((await f.reconcile('accepted', 'provider_accepted', { provider_message_id: 'person@example.test' })).status, 400);
+    assert.equal((await f.reconcile('accepted', 'provider_delivered')).status, 400);
+    assert.equal((await f.reconcile('accepted', 'provider_accepted', { provider_message_id: providerId })).status, 200);
+    assert.equal((await f.reconcile('unknown', 'outcome_unverified')).status, 409);
+    assert.equal((await f.reconcile('delivered', 'provider_delivered', { provider_message_id: crypto.randomUUID() })).status, 409);
+    const results = await Promise.all([f.reconcile('delivered', 'provider_delivered'), f.reconcile('delivered', 'provider_delivered')]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+    return new Response(null, { status: 500 });
+  };
+  const response = await f.announce();
+  assert.equal((await response.json()).status, 'unrecorded');
+  assert.equal(f.attempt().status, 'delivered');
+  assert.equal(f.attempt().provider_message_id, providerId);
+  assert.deepEqual(f.sql.prepare("SELECT note FROM waitlist_delivery_events WHERE kind='reconciliation' ORDER BY rowid").all().map(row => row.note),
+    ['provider_accepted', 'provider_delivered']);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM waitlist_contacts').get().n, 0);
+  assert.equal((await f.announce()).status, 409);
+});
+
+test('ambiguous and malformed provider results retain the unique attempt without retry', async t => {
+  for (const [label, reply] of [
+    ['timeout', () => { throw new Error('synthetic timeout'); }],
+    ['5xx', () => new Response(null, { status: 503 })],
+    ['malformed reference', () => Response.json({ id: 'person@example.test' })],
+  ]) {
+    await t.test(label, async sub => {
+      const f = await hardeningFixture(sub);
+      await f.confirm();
+      f.response = reply;
+      assert.equal((await (await f.announce()).json()).status, 'unknown');
+      assert.equal(f.attempt().provider_message_id, null);
+      assert.equal((await f.announce()).status, 409);
+      assert.equal(f.sends.length, 2);
+    });
+  }
+});
+
+test('email flags fail closed and withdrawal remains independent', async t => {
+  for (const [privacy, confirmation, announcement] of [
+    [undefined, 'true', 'true'], ['false', 'true', 'true'],
+    ['true', undefined, undefined], ['true', undefined, 'true'], ['true', 'false', 'false'],
+  ]) {
+    await t.test(String([privacy, confirmation, announcement]), async sub => {
+      const f = await hardeningFixture(sub);
+      await f.confirm();
+      Object.assign(f.env, { WAITLIST_PRIVACY_READY: privacy, WAITLIST_CONFIRMATION_SEND_ENABLED: confirmation,
+        WAITLIST_SEND_ENABLED: announcement });
+      assert.equal((await f.call('config')).status, 503);
+      assert.equal((await f.call('subscribe', approvedForm)).status, 503);
+      assert.equal((await f.announce()).status, 503);
+      const token = f.sends[0].text.match(/revoke\.html#([a-f0-9]{64})/)[1];
+      assert.equal((await f.call('revoke', { token })).status, 200);
+      assert.equal(f.sends.length, 1);
+    });
+  }
+  const f = await hardeningFixture(t);
+  await f.confirm();
+  f.env.WAITLIST_CONFIRMATION_SEND_ENABLED = 'true';
+  assert.equal((await f.announce()).status, 503);
+  f.env.WAITLIST_CONFIRMATION_SEND_ENABLED = 'false';
+  assert.equal((await f.call('config')).status, 503);
+  assert.equal((await f.announce()).status, 202);
+});
+
+test('concurrent announcements share one reservation and one provider call', async t => {
+  const f = await hardeningFixture(t);
+  await f.confirm();
+  const results = await Promise.all([f.announce(), f.announce()]);
+  assert.deepEqual(results.map(r => r.status).sort(), [202, 409]);
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.attempt().status, 'accepted');
+  const terminal = Date.parse(fixtureEnd) + 30 * day;
+  await maintain(f.env, terminal);
+  assert.equal(f.sql.prepare("SELECT total FROM waitlist_terminal_counts WHERE kind='announcement' AND status='accepted'").get().total, 1);
 });

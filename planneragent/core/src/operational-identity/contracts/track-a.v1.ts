@@ -132,6 +132,7 @@ export interface BaselinePlatformRoleV1 {
 export type BaselinePlatformPermissionCode =
   | "VIEW_COCKPIT"
   | "UPLOAD_DATA"
+  | "INTRODUCE_DOCUMENTARY_EVIDENCE"
   | "MANAGE_PROFILE"
   | "SELECT_COMPANY"
   | "REQUEST_ROLE_CONFIRMATION";

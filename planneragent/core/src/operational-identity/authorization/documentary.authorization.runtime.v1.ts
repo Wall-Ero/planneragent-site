@@ -147,6 +147,54 @@ function assertPolicy(
   }
 }
 
+/** Revalidate an already consumed claim on the admission writer's connection. */
+export async function revalidateConsumedDocumentaryAdmissionV1(
+  db: DatabaseSync, scope: DocumentaryScope, submitted: DocumentaryRequestBindingV1,
+  decisionId: AuthorizationDecisionId, at: string,
+): Promise<{ expiresAt: number; ownershipInvalidAt?: string }> {
+  if (!db.isTransaction) fail("DOCUMENTARY_ADMISSION_TRANSACTION_REQUIRED");
+  const binding = readBinding(scope, submitted);
+  const request = readRequest(db, binding);
+  const context = binding.context;
+  const repositories = new D1OperationalIdentityRepositories(sqliteOirDatabase(db));
+  const decision = await repositories.authorizations.find(decisionId);
+  const link = db.prepare(`SELECT b.binding_digest, c.claimed_at, s.issued_at, s.consumed_at
+    FROM oir_documentary_decision_bindings b
+    JOIN oir_documentary_claims c USING (request_id, decision_id)
+    JOIN oir_authorization_consumptions s ON s.authorization_decision_id = b.decision_id
+    WHERE b.request_id = ? AND b.decision_id = ? AND s.lifecycle_state = 'CONSUMED'
+      AND s.consumption_reference = ?`)
+    .get(context.request_id, decisionId, `documentary:${context.request_id}`);
+  if (!decision || !link || decision.permission !== DOCUMENTARY_CAPABILITY_V1 || decision.decision !== "ADMITTED" ||
+    link.binding_digest !== binding.binding_digest || decisionScopeKeys.some(key => decision[key] !== context[key]) ||
+    link.issued_at !== decision.issued_at || typeof link.claimed_at !== "string" ||
+    link.claimed_at !== link.consumed_at || link.claimed_at < decision.issued_at ||
+    link.claimed_at >= decision.expires_at || link.claimed_at > at ||
+    decision.issued_at < context.valid_from || decision.expires_at > context.expires_at) {
+    fail("DOCUMENTARY_BINDING_MISMATCH");
+  }
+  requireWindow(binding, at);
+  if (at >= decision.expires_at) fail("DOCUMENTARY_EXPIRED");
+  const current = await currentScope(db, repositories, scope, at);
+  assertPolicy(db, binding, request.policy_fingerprint);
+  const expiresAt = Math.min(current.session_expiry, Date.parse(decision.expires_at), Date.parse(context.expires_at));
+  // The writer lock freezes rows, but effective-time boundaries can still elapse.
+  // Enumerate boundary timestamps only. The canonical resolver decides validity at each instant.
+  const boundaries = db.prepare(`SELECT effective_from AS boundary FROM oir_tenant_company_ownership WHERE company_id = ?
+    UNION SELECT effective_until FROM oir_tenant_company_ownership WHERE company_id = ?
+    ORDER BY boundary`).all(scope.company_id, scope.company_id);
+  for (const { boundary } of boundaries) {
+    if (typeof boundary !== "string" || boundary <= at || boundary >= new Date(expiresAt).toISOString()) continue;
+    try {
+      await currentScope(db, repositories, scope, boundary);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "DOCUMENTARY_SCOPE_INVALID") throw error;
+      return { expiresAt, ownershipInvalidAt: boundary };
+    }
+  }
+  return { expiresAt };
+}
+
 /**
  * The caller supplies resolved server scope and a stable server operation key.
  * Each operation uses an owned SQLite connection and reserves the writer before revalidation.
